@@ -174,6 +174,12 @@ impl InputBackend for WaylandInputMethodBackend {
         self.fallback.as_ref().is_some_and(|fb| fb.has_held_keys())
     }
 
+    fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fb| fb.has_unaccounted_held_keys(active_held))
+    }
+
     fn watchdog_tick(
         &mut self,
         active_held: &[KeyCode],

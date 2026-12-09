@@ -648,6 +648,11 @@ pub enum ModifierKind {
 }
 
 impl ModifierKind {
+    /// Modifiers whose key stays pressed while latched or locked (everything except CapsLock,
+    /// which is a toggle tap). The stuck-key watchdog must not release these while active.
+    pub const WATCHDOG_KINDS: [Self; 5] =
+        [Self::Shift, Self::Ctrl, Self::Alt, Self::AltGr, Self::Super];
+
     /// Primary Linux evdev scan code for this modifier.
     #[must_use]
     pub const fn keycode(self) -> KeyCode {

@@ -1,6 +1,8 @@
 //! Shared `tiny-skia` + `cosmic-text` + `resvg` rendering engine used by both the
 //! floating keyboard overlay and the built-in Settings & Presets window.
 
+use std::collections::HashMap;
+
 use cosmic_text::{
     Align, Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
     Weight, Wrap,
@@ -14,11 +16,32 @@ use wlboard_core::{Color, IconId, Rect};
 use crate::icons::IconCache;
 
 /// Text horizontal alignment inside a target rectangle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+/// Upper bound on cached shaped text buffers. A keyboard plus the Settings window uses a few
+/// hundred distinct labels; typing into a text field adds one entry per keystroke, so the cache
+/// is simply cleared when it fills up.
+const TEXT_CACHE_CAPACITY: usize = 512;
+
+/// Everything that affects shaping and layout of one `draw_text` call (color and position do not).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextKey {
+    text: String,
+    font_px_bits: u32,
+    box_w_bits: u32,
+    box_h_bits: u32,
+    weight: u16,
+    align: TextAlign,
+}
+
+struct ShapedText {
+    buffer: Buffer,
+    line_count: usize,
 }
 
 /// Shared CPU software renderer with font shaping (BiDi Arabic, Cyrillic, Polish, Latin) and SVG cache.
@@ -28,6 +51,9 @@ pub struct UiRenderer {
     pub icons: IconCache,
     ui_font_family: Option<String>,
     available_weights: Vec<u16>,
+    /// Shaped text keyed by content, size and box: every frame used to re-run HarfBuzz shaping
+    /// (and BiDi for Arabic) for every label, which dominated redraw time.
+    text_cache: HashMap<TextKey, ShapedText>,
 }
 
 impl Default for UiRenderer {
@@ -104,6 +130,7 @@ impl UiRenderer {
             icons: IconCache::new(),
             ui_font_family,
             available_weights,
+            text_cache: HashMap::new(),
         }
     }
 
@@ -342,26 +369,41 @@ impl UiRenderer {
         let box_w_px = (rect.w * scale).max(1.0);
         let box_h_px = (rect.h * scale).max(line_height_px);
 
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_height_px));
-        buffer.set_wrap(Wrap::None);
-        buffer.set_size(Some(box_w_px), Some(box_h_px));
-
-        let cosmic_align = match align {
-            TextAlign::Left => Align::Left,
-            TextAlign::Center => Align::Center,
-            TextAlign::Right => Align::Right,
-        };
         let resolved_weight = self.resolve_weight(weight);
+        let key = TextKey {
+            text: text.to_owned(),
+            font_px_bits: font_px.to_bits(),
+            box_w_bits: box_w_px.to_bits(),
+            box_h_bits: box_h_px.to_bits(),
+            weight: resolved_weight.0,
+            align,
+        };
+        if !self.text_cache.contains_key(&key) && self.text_cache.len() >= TEXT_CACHE_CAPACITY {
+            self.text_cache.clear();
+        }
+        let font_system = &mut self.font_system;
         let family = self
             .ui_font_family
             .as_deref()
             .map_or(Family::SansSerif, Family::Name);
-        let attrs = Attrs::new().family(family).weight(resolved_weight);
-        buffer.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
-        buffer.shape_until_scroll(&mut self.font_system, false);
+        let shaped = self.text_cache.entry(key).or_insert_with(|| {
+            let mut buffer = Buffer::new(font_system, Metrics::new(font_px, line_height_px));
+            buffer.set_wrap(Wrap::None);
+            buffer.set_size(Some(box_w_px), Some(box_h_px));
+            let cosmic_align = match align {
+                TextAlign::Left => Align::Left,
+                TextAlign::Center => Align::Center,
+                TextAlign::Right => Align::Right,
+            };
+            let attrs = Attrs::new().family(family).weight(resolved_weight);
+            buffer.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
+            buffer.shape_until_scroll(font_system, false);
+            let line_count = buffer.layout_runs().count();
+            ShapedText { buffer, line_count }
+        });
 
         // Compute vertical centering offset based on total laid-out lines.
-        let line_count = buffer.layout_runs().count().max(1) as f32;
+        let line_count = shaped.line_count.max(1) as f32;
         let text_total_h = line_count * line_height_px;
         let origin_x = (rect.x * scale).round() as i32;
         let origin_y = ((rect.y * scale) + ((rect.h * scale - text_total_h) * 0.5)).round() as i32;
@@ -376,8 +418,8 @@ impl UiRenderer {
         let data = pixmap.data_mut();
         let text_color = TextColor::rgba(color.r, color.g, color.b, color.a);
 
-        buffer.draw(
-            &mut self.font_system,
+        shaped.buffer.draw(
+            font_system,
             &mut self.swash_cache,
             text_color,
             |gx, gy, w, h, glyph_color| {
@@ -467,5 +509,54 @@ pub fn copy_pixmap_offset_to_argb8888(
             d[2] = s[0]; // R
             d[3] = s[3]; // A
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_label(r: &mut UiRenderer, text: &str, color: Color) -> Pixmap {
+        let mut pm = Pixmap::new(160, 48).expect("pixmap");
+        r.draw_text(
+            &mut pm,
+            text,
+            Rect::new(0.0, 0.0, 160.0, 48.0),
+            20.0,
+            500,
+            color,
+            TextAlign::Center,
+            1.0,
+        );
+        pm
+    }
+
+    #[test]
+    fn cached_text_renders_identically_and_ignores_color_in_key() {
+        let mut r = UiRenderer::new();
+        let white = Color::rgb(255, 255, 255);
+        let first = render_label(&mut r, "Привет ض", white);
+        assert_eq!(r.text_cache.len(), 1);
+        assert!(first.data().iter().any(|&b| b != 0), "text drew nothing");
+
+        let second = render_label(&mut r, "Привет ض", white);
+        assert_eq!(r.text_cache.len(), 1, "same label must hit the cache");
+        assert_eq!(first.data(), second.data(), "cached render differs");
+
+        let red = render_label(&mut r, "Привет ض", Color::rgb(255, 0, 0));
+        assert_eq!(r.text_cache.len(), 1, "color must not be part of the key");
+        assert_ne!(first.data(), red.data());
+
+        let _ = render_label(&mut r, "Other", white);
+        assert_eq!(r.text_cache.len(), 2);
+    }
+
+    #[test]
+    fn text_cache_is_bounded() {
+        let mut r = UiRenderer::new();
+        for i in 0..(TEXT_CACHE_CAPACITY + 10) {
+            let _ = render_label(&mut r, &i.to_string(), Color::rgb(0, 0, 0));
+        }
+        assert!(r.text_cache.len() <= TEXT_CACHE_CAPACITY);
     }
 }

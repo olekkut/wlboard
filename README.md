@@ -175,6 +175,23 @@ Both Lockscreen and SDDM login screen integration can be enabled or disabled dir
 - Saved Custom Panels: `~/.config/wlboard/panels/*.json`
 - Saved User Presets: `~/.config/wlboard/presets/*.json`
 - Custom Layout Overrides: `~/.config/wlboard/layouts/*.json`
+- Log file: `~/.local/state/wlboard/wlboard.log` (`$XDG_STATE_HOME`), rotated to `wlboard.log.1` past 1 MiB; panics are logged there with a backtrace
+
+### Debugging & Development
+
+| Flag | Environment | Effect |
+|---|---|---|
+| `--backend <auto\|null\|uinput\|vk>` | `WLBOARD_BACKEND` | Force the input backend. `null` injects nothing (presses are logged at `debug`), so no uinput access is needed |
+| `--force-input-method` | `WLBOARD_FORCE_INPUT_METHOD=1` | Let `--input-method` show its panel on an unlocked desktop, not only on Lockscreen/SDDM |
+| `--no-system-integration` | `WLBOARD_NO_SYSTEM_INTEGRATION=1` | Never write desktop config: no KDE layout switching, `kxkbrc`/`kwinrc` edits, or SDDM `pkexec` |
+| `--log-file <path>` | `WLBOARD_LOG_FILE` | Log somewhere else; `-` disables the log file |
+
+Verbosity follows `RUST_LOG` (default `wlboard=info`). A safe local run, isolated from your real config:
+
+```bash
+XDG_CONFIG_HOME=/tmp/wlboard-dev RUST_LOG=wlboard=debug \
+  cargo run -- --backend null --no-system-integration --log-file -
+```
 
 ---
 

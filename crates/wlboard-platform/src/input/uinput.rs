@@ -72,6 +72,10 @@ impl InputBackend for UInputBackend {
         !self.pressed.is_empty()
     }
 
+    fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
+        self.pressed.keys().any(|kc| !active_held.contains(kc))
+    }
+
     fn watchdog_tick(
         &mut self,
         active_held: &[KeyCode],
