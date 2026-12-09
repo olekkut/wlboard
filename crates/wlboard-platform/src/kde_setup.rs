@@ -88,6 +88,7 @@ pub fn detect_kde_lockscreen_status() -> KdeLockscreenStatus {
 /// `~/.config/environment.d/70-wlboard-kwin.conf` (`KWIN_IM_SHOW_ALWAYS=1`) so
 /// clicking the Lockscreen Virtual Keyboard button works with both touchscreens and mouse!
 pub fn enable_kde_lockscreen_support() -> Result<String, String> {
+    crate::dev::guard_system_integration()?;
     let kwinrc = kwinrc_path().ok_or_else(|| "Could not locate ~/.config directory".to_owned())?;
     let env_conf =
         env_d_path().ok_or_else(|| "Could not locate ~/.config/environment.d".to_owned())?;
@@ -123,6 +124,7 @@ pub fn enable_kde_lockscreen_support() -> Result<String, String> {
 /// Safely disable KDE Plasma Lockscreen virtual keyboard integration for `wlboard`
 /// without affecting any other KWin or Plasma settings.
 pub fn disable_kde_lockscreen_support() -> Result<String, String> {
+    crate::dev::guard_system_integration()?;
     if let Some(kwinrc) = kwinrc_path()
         && kwinrc.exists()
     {
@@ -152,6 +154,7 @@ pub fn disable_kde_lockscreen_support() -> Result<String, String> {
 
 /// Remove the `KWIN_IM_SHOW_ALWAYS=1` override file if the user wants touch-only IM activation.
 pub fn disable_kde_lockscreen_mouse_override() -> Result<String, String> {
+    crate::dev::guard_system_integration()?;
     let env_conf =
         env_d_path().ok_or_else(|| "Could not locate ~/.config/environment.d".to_owned())?;
     if env_conf.exists() {
@@ -175,6 +178,7 @@ fn find_sddm_script() -> Option<PathBuf> {
 
 /// Enable `wlboard` on the SDDM Wayland login screen via standard GUI Polkit (`pkexec`) prompt.
 pub fn enable_sddm_support_gui() -> Result<String, String> {
+    crate::dev::guard_system_integration()?;
     let Some(script) = find_sddm_script() else {
         return Err("setup-sddm.sh not found (install the wlboard .deb package first)".to_owned());
     };
@@ -198,6 +202,7 @@ pub fn enable_sddm_support_gui() -> Result<String, String> {
 
 /// Safely disable `wlboard` on the SDDM Wayland login screen via GUI Polkit (`pkexec`) prompt.
 pub fn disable_sddm_support_gui() -> Result<String, String> {
+    crate::dev::guard_system_integration()?;
     let Some(script) = find_sddm_script() else {
         return Err("setup-sddm.sh not found.".to_owned());
     };
@@ -227,6 +232,9 @@ pub fn disable_sddm_support_gui() -> Result<String, String> {
 /// desktop overlay while the user is working on an unlocked desktop.
 #[must_use]
 pub fn is_lockscreen_or_greeter_active() -> bool {
+    if crate::dev::dev_overrides().force_input_method {
+        return true;
+    }
     if std::env::var("XDG_SESSION_CLASS")
         .map(|v| v.eq_ignore_ascii_case("greeter"))
         .unwrap_or(false)

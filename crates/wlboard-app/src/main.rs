@@ -7,10 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
-use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
-use wlboard_platform::{IpcCommand, try_send_ipc_command};
+use tracing::{error, info, warn};
+use wlboard_platform::{
+    BackendOverride, DevOverrides, IpcCommand, install_dev_overrides, try_send_ipc_command,
+};
 use wlboard_ui::{LaunchOptions, generate_preview_suite, run_app};
+
+mod logging;
 
 /// Lightweight, customizable native Wayland & X11 floating virtual keyboard.
 #[derive(Debug, Parser)]
@@ -55,17 +58,56 @@ struct Cli {
     /// Render offline visual verification PNG previews into a directory and exit.
     #[arg(long, value_name = "DIR", hide = true)]
     render_previews: Option<PathBuf>,
+
+    /// Log file path (default: $XDG_STATE_HOME/wlboard/wlboard.log; "-" disables). Env: WLBOARD_LOG_FILE.
+    #[arg(long, value_name = "PATH", help_heading = "Debugging")]
+    log_file: Option<PathBuf>,
+
+    /// Force the input backend: auto, null (inject nothing), uinput, vk. Env: WLBOARD_BACKEND.
+    #[arg(long, value_name = "NAME", value_parser = parse_backend, help_heading = "Debugging")]
+    backend: Option<BackendOverride>,
+
+    /// Let --input-method show on an unlocked desktop (not only Lockscreen/SDDM). Env: WLBOARD_FORCE_INPUT_METHOD=1.
+    #[arg(long, help_heading = "Debugging")]
+    force_input_method: bool,
+
+    /// Never change desktop config (kxkbrc, kwinrc, KDE layout, SDDM). Env: WLBOARD_NO_SYSTEM_INTEGRATION=1.
+    #[arg(long, help_heading = "Debugging")]
+    no_system_integration: bool,
+}
+
+fn parse_backend(raw: &str) -> Result<BackendOverride, String> {
+    BackendOverride::parse(raw).ok_or_else(|| {
+        format!(
+            "unknown backend '{raw}' (expected one of: {})",
+            BackendOverride::VALUES
+        )
+    })
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wlboard=info")),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+
+    let log_path = logging::init(logging::LogFile::from_cli(cli.log_file.clone()));
+    logging::install_panic_hook();
+    if let Some(ref path) = log_path {
+        tracing::debug!("Logging to {}", path.display());
+    }
+
+    let env = DevOverrides::from_env();
+    if let Ok(raw) = std::env::var("WLBOARD_BACKEND")
+        && BackendOverride::parse(&raw).is_none()
+    {
+        warn!(
+            "Ignoring WLBOARD_BACKEND={raw:?} (expected one of: {})",
+            BackendOverride::VALUES
+        );
+    }
+    install_dev_overrides(DevOverrides {
+        backend: cli.backend.unwrap_or(env.backend),
+        force_input_method: cli.force_input_method || env.force_input_method,
+        no_system_integration: cli.no_system_integration || env.no_system_integration,
+    });
 
     if let Some(dir) = cli.render_previews {
         return match generate_preview_suite(&dir) {

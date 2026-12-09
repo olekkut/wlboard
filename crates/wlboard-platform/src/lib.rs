@@ -4,6 +4,7 @@
 //! - Native StatusNotifierItem system tray + D-Bus menu
 //! - Single-instance IPC service (`io.github.olekkut.wlboard`)
 
+pub mod dev;
 pub mod input;
 pub mod ipc;
 pub mod kde_setup;
@@ -18,6 +19,7 @@ use tracing::{debug, info, warn};
 use wlboard_core::{KeyboardStyle, LayoutRegistry};
 use zbus::connection::Builder as ConnectionBuilder;
 
+pub use dev::{BackendOverride, DevOverrides, dev_overrides, install_dev_overrides};
 pub use input::{
     InputBackend, InputError, InputManager, STUCK_KEY_TIMEOUT, WaylandInputMethodBackend,
 };
@@ -232,6 +234,13 @@ fn run_dbus_worker(
                     code,
                     auto_register,
                 } => {
+                    if dev_overrides().no_system_integration {
+                        debug!(
+                            "SyncSystemLayout({code}) skipped: {}",
+                            dev::SYSTEM_INTEGRATION_DISABLED
+                        );
+                        continue;
+                    }
                     let ok = plasma
                         .set_system_layout(&conn, &registry, &code, auto_register)
                         .await;

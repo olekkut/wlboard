@@ -17,15 +17,16 @@ on:
         type: boolean
         default: false
 
+# Least privilege by default; only the publish job can write releases and attestations.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   NFPM_VERSION: "2.43.0"
+  NFPM_SHA256: "a80d5f724ed70b192ffa8a2bde469c013cef559c8afa3441eb51dd9a918beb6b"
   ZIG_VERSION: "0.14.1"
+  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
   GLIBC_FLOOR: "2.31"
 
 jobs:
@@ -36,21 +37,25 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Resolve release tag and semantic version
         id: meta
         shell: bash
+        # Workflow inputs go through env, never straight into the script (prevents script injection).
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
             DRY_RUN="false"
           else
-            DRY_RUN="${{ inputs.dry_run }}"
-            TAG="${{ inputs.tag }}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+            TAG="${INPUT_TAG}"
             if [[ -z "${TAG}" ]]; then
               TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1)"
             fi
@@ -59,7 +64,19 @@ jobs:
               TAG="v${CARGO_VER}"
             fi
           fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.+~-][0-9A-Za-z.+~-]+)?$ ]]; then
+            echo "Error: '${TAG}' is not a valid release tag (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
+
+          # A published release must be built from code whose Cargo.toml says the same version.
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "${DRY_RUN}" != "true" && "${VERSION}" != "${CARGO_VER}" ]]; then
+            echo "Error: tag ${TAG} does not match Cargo.toml workspace version ${CARGO_VER}" >&2
+            exit 1
+          fi
+
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "dry_run=${DRY_RUN}" >> "${GITHUB_OUTPUT}"
@@ -79,44 +96,68 @@ jobs:
             rust_target: aarch64-unknown-linux-gnu
             zig_target: aarch64-unknown-linux-gnu.2.31
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
+          components: llvm-tools
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.arch }}
 
-      - name: Install Zig ${{ env.ZIG_VERSION }}
-        uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum-pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL -o "${RUNNER_TEMP}/${ARCHIVE}" "https://ziglang.org/download/${ZIG_VERSION}/${ARCHIVE}"
+          echo "${ZIG_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/zig"
+          tar -xJf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}/zig" --strip-components=1
+          echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
 
-      - name: Install nfpm v${{ env.NFPM_VERSION }}
+      - name: Install nfpm v${{ env.NFPM_VERSION }} (checksum-pinned)
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin nfpm
+          ARCHIVE="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${ARCHIVE}" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${ARCHIVE}"
+          echo "${NFPM_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          sudo tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C /usr/local/bin nfpm
           nfpm --version
 
       - name: Build portable binary (${{ matrix.zig_target }})
         shell: bash
+        # zig's linker turns the `--strip-debug` that `strip = "debuginfo"` passes into a full
+        # strip, dropping the symbol table panic backtraces need. Link unstripped here and strip
+        # only the debug info in the next step.
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "false"
         run: |
           set -euo pipefail
-          cargo zigbuild --release --target "${{ matrix.zig_target }}" --bin wlboard
+          cargo zigbuild --release --locked --target "${{ matrix.zig_target }}" --bin wlboard
           ls -lh "target/${{ matrix.rust_target }}/release/wlboard"
 
-      - name: Verify stripped ELF & GLIBC <= ${{ env.GLIBC_FLOOR }} floor
+      - name: Strip debug info, keep symbol table
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.rust_target }}/release/wlboard"
+          OBJCOPY="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy"
+          "${OBJCOPY}" --strip-debug "${BIN}"
+          ls -lh "${BIN}"
+
+      - name: Verify symbols, dependencies & GLIBC <= ${{ env.GLIBC_FLOOR }} floor
         shell: bash
         run: |
           set -euo pipefail
@@ -124,10 +165,12 @@ jobs:
 
       - name: Build .deb, .rpm, .pkg.tar.zst, and .tar.gz packages (${{ matrix.arch }})
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
           ./packaging/build-packages.sh \
-            --version "${{ needs.resolve-version.outputs.version }}" \
+            --version "${VERSION}" \
             --arch "${{ matrix.arch }}" \
             --bin "target/${{ matrix.rust_target }}/release/wlboard" \
             --out-dir dist \
@@ -135,17 +178,18 @@ jobs:
 
       - name: Inspect built packages (${{ matrix.arch }})
         shell: bash
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          VER="${{ needs.resolve-version.outputs.version }}"
-          ARCH="${{ matrix.arch }}"
           dpkg-deb --info "dist/wlboard-${VER}-linux-${ARCH}.deb"
           dpkg-deb --contents "dist/wlboard-${VER}-linux-${ARCH}.deb"
           tar -tzf "dist/wlboard-${VER}-linux-${ARCH}.tar.gz"
           zstd -dc "dist/wlboard-${VER}-linux-${ARCH}.pkg.tar.zst" | tar -tf -
 
       - name: Upload architecture packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.arch }}
           path: dist/wlboard-*
@@ -154,9 +198,13 @@ jobs:
   publish:
     needs: [resolve-version, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download built packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: release-assets
@@ -164,9 +212,10 @@ jobs:
 
       - name: Generate SHA256SUMS and verify all 9 release assets
         shell: bash
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
-          VER="${{ needs.resolve-version.outputs.version }}"
           cd release-assets
           EXPECTED=(
             "wlboard-${VER}-linux-x86_64.deb"
@@ -193,7 +242,7 @@ jobs:
           fi
 
       - name: Upload combined release-assets artifact (dry-run & audit copy)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wlboard-${{ needs.resolve-version.outputs.version }}-release-assets
           path: release-assets/*
@@ -201,13 +250,13 @@ jobs:
 
       - name: Attest build provenance for all 9 release assets
         if: needs.resolve-version.outputs.dry_run != 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: release-assets/*
 
       - name: Publish GitHub Release with all 9 assets
         if: needs.resolve-version.outputs.dry_run != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
           generate_release_notes: true

@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use tracing::debug;
 use wlboard_core::KeyCode;
 
 use crate::input::{InputBackend, InputError};
@@ -33,11 +34,13 @@ impl InputBackend for NullInputBackend {
         format!("No active input backend ({})", self.reason)
     }
 
-    fn press_key(&mut self, _code: KeyCode) -> Result<(), InputError> {
+    fn press_key(&mut self, code: KeyCode) -> Result<(), InputError> {
+        debug!("null backend: press {code:?}");
         Ok(())
     }
 
-    fn release_key(&mut self, _code: KeyCode) -> Result<(), InputError> {
+    fn release_key(&mut self, code: KeyCode) -> Result<(), InputError> {
+        debug!("null backend: release {code:?}");
         Ok(())
     }
 

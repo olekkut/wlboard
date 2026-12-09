@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verify that a compiled ELF binary is stripped, dynamically linked only to baseline
+# Verify that a compiled ELF binary has no DWARF debug info but keeps its symbol table
+# (so panic backtraces show function names), is dynamically linked only to baseline
 # system libraries, and requires no GLIBC symbol newer than MAX_GLIBC (default: 2.31).
 #
 # Usage: ./packaging/check-glibc.sh <binary-path> [max-glibc-version]
@@ -18,6 +19,18 @@ if [[ ! -f "${BIN}" ]]; then
     echo "Error: binary not found: ${BIN}" >&2
     exit 1
 fi
+
+echo "=== ELF Sections (${BIN}) ==="
+SECTIONS="$(readelf -S -W "${BIN}")"
+if ! grep -qE '[[:space:]]\.symtab[[:space:]]' <<< "${SECTIONS}"; then
+    echo "Error: ${BIN} has no .symtab (fully stripped); panic backtraces would have no function names" >&2
+    exit 1
+fi
+if grep -qE '[[:space:]]\.debug_' <<< "${SECTIONS}"; then
+    echo "Error: ${BIN} still contains DWARF .debug_* sections; strip them with --strip-debug" >&2
+    exit 1
+fi
+echo "OK: symbol table present, no DWARF debug info."
 
 echo "=== ELF Dynamic Dependencies (${BIN}) ==="
 NEEDED="$(readelf -d "${BIN}" | awk -F'[][]' '/\(NEEDED\)/ { print $2 }')"

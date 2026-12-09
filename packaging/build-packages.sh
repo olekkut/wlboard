@@ -81,7 +81,7 @@ esac
 
 if [[ -z "${BIN_PATH}" ]]; then
     echo "Building release binary for host architecture..."
-    cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml"
+    cargo build --release --locked --manifest-path "${ROOT_DIR}/Cargo.toml"
     BIN_PATH="${ROOT_DIR}/target/release/wlboard"
 fi
 

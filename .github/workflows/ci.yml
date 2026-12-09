@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,12 +22,15 @@ jobs:
   check-test-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Install xkbcomp, fonts, and shellcheck for verification
         run: sudo apt-get update && sudo apt-get install -y x11-xkb-utils fonts-dejavu-core shellcheck
@@ -26,18 +38,25 @@ jobs:
       - name: Lint packaging scripts & nfpm manifest
         run: |
           set -euo pipefail
-          bash -n packaging/build-packages.sh packaging/check-glibc.sh packaging/aur/update-pkgbuild.sh packaging/deb/build-deb.sh packaging/deb/setup-sddm.sh packaging/deb/setup-uinput.sh
-          sh -n packaging/scripts/postinstall.sh packaging/scripts/postremove.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh packaging/deb/postinst packaging/deb/wlboard-im packaging/deb/wlboard-sddm-kwin
+          # `bash -n a b c` only parses `a` (the rest become its arguments), so check each file.
+          for f in packaging/build-packages.sh packaging/check-glibc.sh packaging/aur/update-pkgbuild.sh \
+                   packaging/deb/build-deb.sh packaging/deb/setup-sddm.sh packaging/deb/setup-uinput.sh; do
+            bash -n "$f"
+          done
+          for f in packaging/scripts/postinstall.sh packaging/scripts/postremove.sh packaging/tarball/install.sh \
+                   packaging/tarball/uninstall.sh packaging/deb/postinst packaging/deb/wlboard-im packaging/deb/wlboard-sddm-kwin; do
+            sh -n "$f"
+          done
           shellcheck packaging/build-packages.sh packaging/check-glibc.sh packaging/aur/update-pkgbuild.sh packaging/scripts/postinstall.sh packaging/scripts/postremove.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run unit & rendering tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked

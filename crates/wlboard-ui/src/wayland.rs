@@ -534,7 +534,12 @@ impl WlboardRuntime {
         let save_at = self
             .config_dirty_since
             .map(|t| t + Duration::from_millis(250));
-        let watchdog_at = if self.input.has_held_keys() {
+        // Latched/locked modifiers and the repeating key are held on purpose; only arm the
+        // watchdog when some other key is pressed, so a locked Shift costs 0 wakeups/sec.
+        let watchdog_at = if self
+            .input
+            .has_unaccounted_held_keys(&self.watchdog_active_keys())
+        {
             Some(
                 *self
                     .watchdog_deadline
@@ -962,6 +967,20 @@ impl WlboardRuntime {
         }
     }
 
+    /// Keys the UI holds down on purpose (active modifiers and the repeating key), which the
+    /// stuck-key watchdog must never release.
+    fn watchdog_active_keys(&self) -> Vec<wlboard_core::KeyCode> {
+        let mut active_held: Vec<_> = wlboard_core::ModifierKind::WATCHDOG_KINDS
+            .into_iter()
+            .filter(|kind| self.state.modifiers.is_active(*kind))
+            .map(wlboard_core::ModifierKind::keycode)
+            .collect();
+        if let Some(ref rep) = self.repeat {
+            active_held.push(rep.keycode);
+        }
+        active_held
+    }
+
     fn periodic_tick(&mut self) {
         let now = Instant::now();
 
@@ -974,26 +993,12 @@ impl WlboardRuntime {
         }
 
         if self.input.has_held_keys() {
-            let mut active_held = Vec::new();
-            for kind in [
-                wlboard_core::ModifierKind::Shift,
-                wlboard_core::ModifierKind::Ctrl,
-                wlboard_core::ModifierKind::Alt,
-                wlboard_core::ModifierKind::AltGr,
-                wlboard_core::ModifierKind::Super,
-            ] {
-                if self.state.modifiers.is_active(kind) {
-                    active_held.push(kind.keycode());
-                }
-            }
-            if let Some(ref rep) = self.repeat {
-                active_held.push(rep.keycode);
-            }
+            let active_held = self.watchdog_active_keys();
             let released = self.input.watchdog_tick(&active_held, now);
             if released > 0 {
                 debug!("Stuck-key watchdog released {released} orphaned key(s)");
             }
-            self.watchdog_deadline = if self.input.has_held_keys() {
+            self.watchdog_deadline = if self.input.has_unaccounted_held_keys(&active_held) {
                 Some(now + WATCHDOG_CHECK_DELAY)
             } else {
                 None

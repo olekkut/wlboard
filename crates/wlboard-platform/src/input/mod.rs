@@ -16,6 +16,8 @@ use wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wlboard_core::{InputCommand, KeyCode, LayoutDefinition, ModifierKind};
 
+use crate::dev::BackendOverride;
+
 pub use input_method::WaylandInputMethodBackend;
 pub use null::NullInputBackend;
 pub use uinput::UInputBackend;
@@ -93,6 +95,14 @@ pub trait InputBackend: Send {
         false
     }
 
+    /// Returns true if a tracked pressed key is missing from `active_held` (the keys the UI
+    /// knows are held on purpose: latched/locked modifiers, the repeating key), i.e. a key the
+    /// stuck-key watchdog may need to release. Backends that track pressed keys should
+    /// override this; the default is conservative.
+    fn has_unaccounted_held_keys(&self, _active_held: &[KeyCode]) -> bool {
+        self.has_held_keys()
+    }
+
     fn watchdog_tick(&mut self, active_held: &[KeyCode], now: Instant)
     -> Result<usize, InputError>;
 }
@@ -114,7 +124,27 @@ impl InputManager {
         wayland_vk: Option<ZwpVirtualKeyboardV1>,
         initial_layout: &LayoutDefinition,
     ) -> Self {
-        if let Some(vk) = wayland_vk {
+        let forced = crate::dev::dev_overrides().backend;
+        let null = |reason: String| Self {
+            backend: Box::new(NullInputBackend::new(reason)),
+            im_backend: None,
+            uses_wayland_vk: false,
+        };
+        match forced {
+            BackendOverride::Null => {
+                info!("Selected input backend: null (forced by --backend null)");
+                return null("Input disabled by --backend null / WLBOARD_BACKEND=null".to_owned());
+            }
+            BackendOverride::VirtualKeyboard if wayland_vk.is_none() => {
+                return null(
+                    "Waiting for zwp_virtual_keyboard_v1 (--backend vk disables uinput fallback)"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+
+        if let Some(vk) = wayland_vk.filter(|_| forced != BackendOverride::Uinput) {
             match WaylandVirtualKeyboardBackend::new(vk, initial_layout) {
                 Ok(b) => {
                     info!("Selected input backend: {}", b.name());
@@ -123,6 +153,12 @@ impl InputManager {
                         im_backend: None,
                         uses_wayland_vk: true,
                     };
+                }
+                Err(err) if forced == BackendOverride::VirtualKeyboard => {
+                    warn!(
+                        "Wayland virtual keyboard setup failed ({err}); --backend vk set, not falling back"
+                    );
+                    return null(format!("zwp_virtual_keyboard_v1 setup failed: {err}"));
                 }
                 Err(err) => {
                     warn!("Wayland virtual keyboard setup failed ({err}); falling back to uinput");
@@ -155,9 +191,15 @@ impl InputManager {
     /// Construct an InputManager prioritizing Wayland `zwp_input_method_v1` with optional uinput fallback.
     #[must_use]
     pub fn for_input_method() -> Self {
-        let fallback: Option<Box<dyn InputBackend>> = UInputBackend::open()
-            .ok()
-            .map(|b| Box::new(b) as Box<dyn InputBackend>);
+        // `--backend null` also disables the uinput fallback used for raw keycodes in IM mode.
+        let fallback: Option<Box<dyn InputBackend>> =
+            if crate::dev::dev_overrides().backend == BackendOverride::Null {
+                None
+            } else {
+                UInputBackend::open()
+                    .ok()
+                    .map(|b| Box::new(b) as Box<dyn InputBackend>)
+            };
         let im = WaylandInputMethodBackend::new(fallback);
         info!("Initialized Wayland Input Method mode (Lockscreen / Plasma Virtual Keyboard)");
         Self {
@@ -257,6 +299,17 @@ impl InputManager {
             im.has_held_keys()
         } else {
             self.backend.has_held_keys()
+        }
+    }
+
+    /// True when the stuck-key watchdog has something to check: a pressed key that is not in
+    /// `active_held`. Latched or locked modifiers alone do not need the watchdog timer.
+    #[must_use]
+    pub fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
+        if let Some(ref im) = self.im_backend {
+            im.has_unaccounted_held_keys(active_held)
+        } else {
+            self.backend.has_unaccounted_held_keys(active_held)
         }
     }
 
