@@ -112,7 +112,6 @@ impl PresetStore {
             return Err(PresetError::EmptyName);
         }
         let path = self.path_for_name(clean_name)?;
-        fs::create_dir_all(&self.dir)?;
 
         let mut clamped = appearance.clone();
         clamped.clamp();
@@ -121,9 +120,7 @@ impl PresetStore {
             appearance: clamped,
         };
         let serialized = serde_json::to_string_pretty(&preset)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, &path)?;
+        crate::fs_util::atomic_write(&path, serialized.as_bytes())?;
         Ok(preset)
     }
 

@@ -1716,12 +1716,9 @@ impl PanelStore {
         clean.id = slug.clone();
         clean.sanitize();
 
-        fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{slug}.json"));
         let serialized = serde_json::to_string_pretty(&clean)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, &path)?;
+        crate::fs_util::atomic_write(&path, serialized.as_bytes())?;
         Ok(clean)
     }
 

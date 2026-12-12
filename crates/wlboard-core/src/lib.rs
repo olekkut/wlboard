@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod config;
+pub mod fs_util;
 pub mod keycode;
 pub mod layout;
 pub mod modifiers;
@@ -12,6 +13,7 @@ pub mod theme;
 pub mod touch;
 
 pub use config::{AppConfig, BehaviorSettings, KeycapStyle, LayoutSettings, WindowGeometry};
+pub use fs_util::atomic_write;
 pub use keycode::{IconId, KeyCode, KeyRole, ModifierKind};
 pub use layout::{
     BUILTIN_LAYOUT_CODES, CompactPage, DEFAULT_VISIBLE_LAYOUT_CODES, KeyAction, KeySpec,

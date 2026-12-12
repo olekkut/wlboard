@@ -315,6 +315,7 @@ impl ColorSlot {
 
 /// The 7 editable theme colors stored in config and user presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeColors {
     pub window_bg: Color,
     pub key_bg: Color,
@@ -358,12 +359,9 @@ impl ThemeColors {
     }
 }
 
-fn default_scale_one() -> f32 {
-    1.0
-}
-
 /// Complete visual appearance configuration (also saved inside User Presets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceSettings {
     pub base: ThemeBase,
     pub colors: ThemeColors,
@@ -371,15 +369,10 @@ pub struct AppearanceSettings {
     pub key_border_width: f32,
     pub opacity: f32,
     pub font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub letter_font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub sub_label_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub modifier_font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub media_icon_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub key_icon_scale: f32,
     pub font_weight: u16,
     pub corner_radius: f32,
@@ -596,5 +589,33 @@ mod tests {
             Color::from_hex("  #2F81F780  "),
             Some(Color::rgba(0x2F, 0x81, 0xF7, 0x80))
         );
+    }
+
+    #[test]
+    fn partial_appearance_and_theme_colors_json_use_defaults_for_missing_fields() {
+        let partial_json = r#"{
+            "base": "frost_light",
+            "opacity": 0.8,
+            "colors": {
+                "accent": { "r": 1, "g": 2, "b": 3, "a": 255 }
+            }
+        }"#;
+
+        let parsed: AppearanceSettings =
+            serde_json::from_str(partial_json).expect("partial appearance JSON should deserialize");
+        let defaults = AppearanceSettings::default();
+        let default_colors = ThemeColors::default();
+
+        assert_eq!(parsed.base, ThemeBase::FrostLight);
+        assert!((parsed.opacity - 0.8).abs() < f32::EPSILON);
+        assert!((parsed.outline_width - defaults.outline_width).abs() < f32::EPSILON);
+        assert!((parsed.letter_font_scale - defaults.letter_font_scale).abs() < f32::EPSILON);
+        assert_eq!(parsed.font_weight, defaults.font_weight);
+        assert_eq!(parsed.keycap_shadow, defaults.keycap_shadow);
+
+        assert_eq!(parsed.colors.accent, Color::rgb(1, 2, 3));
+        assert_eq!(parsed.colors.window_bg, default_colors.window_bg);
+        assert_eq!(parsed.colors.key_bg, default_colors.key_bg);
+        assert_eq!(parsed.colors.window_outline, default_colors.window_outline);
     }
 }
