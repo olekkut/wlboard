@@ -22,7 +22,8 @@ use zbus::connection::Builder as ConnectionBuilder;
 
 pub use dev::{BackendOverride, DevOverrides, dev_overrides, install_dev_overrides};
 pub use input::{
-    InputBackend, InputError, InputManager, STUCK_KEY_TIMEOUT, WaylandInputMethodBackend,
+    ActiveKeymap, InputBackend, InputError, InputManager, KeyLevels, KeyStroke, STUCK_KEY_TIMEOUT,
+    WaylandInputMethodBackend, keysym_to_char, resolve_snippet_char, xkb_keysym_name_to_char,
 };
 pub use ipc::{APP_BUS_NAME, APP_OBJECT_PATH, IpcCommand, try_send_ipc_command};
 pub use kde_setup::{

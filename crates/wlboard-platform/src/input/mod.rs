@@ -3,6 +3,7 @@
 //! and 250 ms stuck-key watchdog.
 
 pub mod input_method;
+pub mod keymap;
 pub mod null;
 pub mod uinput;
 pub mod wayland_vk;
@@ -19,6 +20,10 @@ use wlboard_core::{InputCommand, KeyCode, LayoutDefinition, ModifierKind};
 use crate::dev::BackendOverride;
 
 pub use input_method::WaylandInputMethodBackend;
+pub use keymap::{
+    ActiveKeymap, KeyLevels, KeyStroke, keysym_to_char, resolve_snippet_char,
+    xkb_keysym_name_to_char,
+};
 pub use null::NullInputBackend;
 pub use uinput::UInputBackend;
 pub use wayland_vk::WaylandVirtualKeyboardBackend;
@@ -48,20 +53,14 @@ pub trait InputBackend: Send {
         self.release_key(code)
     }
 
-    /// Type a UTF-8 string (Text Snippet or direct Unicode commit). Default translates ASCII via evdev.
+    /// Type a UTF-8 string (Text Snippet or direct Unicode commit).
+    ///
+    /// Translates characters through [`Self::active_keymap`] when available (supporting non-US
+    /// layouts, Shift, and AltGr), falling back to US QWERTY `KeyCode::from_ascii` only when no
+    /// active keymap is set.
     fn type_text(&mut self, text: &str) -> Result<(), InputError> {
-        for ch in text.chars() {
-            if let Some((kc, need_shift)) = KeyCode::from_ascii(ch) {
-                if need_shift {
-                    self.press_key(KeyCode::LEFTSHIFT)?;
-                }
-                self.tap_key(kc)?;
-                if need_shift {
-                    self.release_key(KeyCode::LEFTSHIFT)?;
-                }
-            }
-        }
-        Ok(())
+        let keymap = self.active_keymap().cloned();
+        type_text_with_keymap(self, keymap.as_ref(), text)
     }
 
     /// Emit a multi-key shortcut chord cleanly (e.g. `Ctrl+C`, `Alt+Tab`).
@@ -87,6 +86,14 @@ pub trait InputBackend: Send {
     fn apply_layout(&mut self, _layout: &LayoutDefinition) -> Result<(), InputError> {
         Ok(())
     }
+
+    /// Return the active keymap used to reverse-map text snippets into evdev keystrokes.
+    fn active_keymap(&self) -> Option<&ActiveKeymap> {
+        None
+    }
+
+    /// Update the OS/compositor physical keymap (used by kernel-level backends such as uinput).
+    fn set_system_keymap(&mut self, _keymap: ActiveKeymap) {}
 
     fn release_all(&mut self) -> Result<(), InputError>;
 
@@ -167,7 +174,8 @@ impl InputManager {
         }
 
         match UInputBackend::open() {
-            Ok(b) => {
+            Ok(mut b) => {
+                let _ = b.apply_layout(initial_layout);
                 info!("Selected input backend: {}", b.name());
                 Self {
                     backend: Box::new(b),
@@ -288,12 +296,29 @@ impl InputManager {
     }
 
     pub fn apply_layout(&mut self, layout: &LayoutDefinition) {
+        if let Some(ref mut im) = self.im_backend
+            && let Err(err) = im.apply_layout(layout)
+        {
+            warn!(
+                "failed applying layout '{}' to IM input backend: {err}",
+                layout.code
+            );
+        }
         if let Err(err) = self.backend.apply_layout(layout) {
             warn!(
                 "failed applying layout '{}' to input backend: {err}",
                 layout.code
             );
         }
+    }
+
+    /// Provide the live OS/compositor keymap (Wayland `wl_keyboard::Keymap` or X11
+    /// `GetKeyboardMapping`) so kernel-level snippet typing uses the actual active system layout.
+    pub fn set_system_keymap(&mut self, keymap: ActiveKeymap) {
+        if let Some(ref mut im) = self.im_backend {
+            im.set_system_keymap(keymap.clone());
+        }
+        self.backend.set_system_keymap(keymap);
     }
 
     pub fn release_all(&mut self) {
@@ -332,6 +357,50 @@ impl InputManager {
     }
 }
 
+/// Emit `text` as evdev keystrokes on `backend` using `keymap` (falling back to US QWERTY when
+/// `keymap` is `None` or empty).
+pub fn type_text_with_keymap<B: InputBackend + ?Sized>(
+    backend: &mut B,
+    keymap: Option<&ActiveKeymap>,
+    text: &str,
+) -> Result<(), InputError> {
+    for ch in text.chars() {
+        if let Some(stroke) = resolve_snippet_char(keymap, ch) {
+            emit_key_stroke(backend, stroke)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_key_stroke<B: InputBackend + ?Sized>(
+    backend: &mut B,
+    stroke: KeyStroke,
+) -> Result<(), InputError> {
+    let mut mod_mask = 0u32;
+    if stroke.altgr {
+        mod_mask |= ModifierKind::AltGr.xkb_mask();
+        backend.press_key(KeyCode::RIGHTALT)?;
+    }
+    if stroke.shift {
+        mod_mask |= ModifierKind::Shift.xkb_mask();
+        backend.press_key(KeyCode::LEFTSHIFT)?;
+    }
+    if mod_mask != 0 {
+        backend.sync_modifiers(mod_mask, 0)?;
+    }
+    backend.tap_key(stroke.keycode)?;
+    if stroke.shift {
+        backend.release_key(KeyCode::LEFTSHIFT)?;
+    }
+    if stroke.altgr {
+        backend.release_key(KeyCode::RIGHTALT)?;
+    }
+    if mod_mask != 0 {
+        backend.sync_modifiers(0, 0)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -341,6 +410,17 @@ mod tests {
     struct MockBackend {
         pressed: HashMap<KeyCode, Instant>,
         events: Vec<(KeyCode, bool)>,
+        keymap: Option<ActiveKeymap>,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                pressed: HashMap::new(),
+                events: Vec::new(),
+                keymap: None,
+            }
+        }
     }
 
     impl InputBackend for MockBackend {
@@ -359,6 +439,19 @@ mod tests {
             self.pressed.remove(&code);
             self.events.push((code, false));
             Ok(())
+        }
+
+        fn apply_layout(&mut self, layout: &LayoutDefinition) -> Result<(), InputError> {
+            self.keymap = Some(ActiveKeymap::from_layout(layout));
+            Ok(())
+        }
+
+        fn active_keymap(&self) -> Option<&ActiveKeymap> {
+            self.keymap.as_ref()
+        }
+
+        fn set_system_keymap(&mut self, keymap: ActiveKeymap) {
+            self.keymap = Some(keymap);
         }
 
         fn release_all(&mut self) -> Result<(), InputError> {
@@ -389,10 +482,7 @@ mod tests {
 
     #[test]
     fn watchdog_releases_orphaned_keys_but_preserves_actively_held_keys() {
-        let mock = MockBackend {
-            pressed: HashMap::new(),
-            events: Vec::new(),
-        };
+        let mock = MockBackend::new();
         let mut mgr = InputManager::with_backend(Box::new(mock), false);
         mgr.execute(&[
             InputCommand::Press(KeyCode::A),
@@ -401,5 +491,89 @@ mod tests {
 
         let released = mgr.watchdog_tick(&[KeyCode::LEFTSHIFT], Instant::now());
         assert_eq!(released, 1);
+    }
+
+    #[test]
+    fn type_text_respects_german_qwertz_layout() {
+        let reg = wlboard_core::LayoutRegistry::new();
+        let mut direct = MockBackend::new();
+        direct.apply_layout(reg.get("de")).expect("apply de");
+        direct.type_text("zyü@").expect("type German snippet");
+        assert_eq!(
+            direct.events,
+            vec![
+                (KeyCode::Y, true),
+                (KeyCode::Y, false),
+                (KeyCode::Z, true),
+                (KeyCode::Z, false),
+                (KeyCode::LEFTBRACE, true),
+                (KeyCode::LEFTBRACE, false),
+                (KeyCode::RIGHTALT, true),
+                (KeyCode::Q, true),
+                (KeyCode::Q, false),
+                (KeyCode::RIGHTALT, false),
+            ],
+            "German QWERTZ must map z->Y, y->Z, ü->LEFTBRACE, @->AltGr+Q"
+        );
+    }
+
+    #[test]
+    fn type_text_respects_french_azerty_xkb_keymap_and_falls_back_to_us_when_unset() {
+        let fr_xkb = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AE01> = 10; <AE02> = 11;
+    <AD01> = 24; <AD02> = 25;
+    <AC01> = 38; <AB01> = 52;
+};
+xkb_symbols "pc+fr" {
+    key <AE01> { symbols[Group1]= [ ampersand, 1 ] };
+    key <AE02> { symbols[Group1]= [ eacute, 2 ] };
+    key <AD01> { symbols[Group1]= [ a, A ] };
+    key <AD02> { symbols[Group1]= [ z, Z ] };
+    key <AC01> { symbols[Group1]= [ q, Q ] };
+    key <AB01> { symbols[Group1]= [ w, W ] };
+};
+};
+"#;
+        let mut fr = MockBackend::new();
+        fr.set_system_keymap(ActiveKeymap::from_xkb_keymap(fr_xkb));
+        fr.type_text("aqwz1&é").expect("type AZERTY snippet");
+        assert_eq!(
+            fr.events,
+            vec![
+                (KeyCode::Q, true),
+                (KeyCode::Q, false),
+                (KeyCode::A, true),
+                (KeyCode::A, false),
+                (KeyCode::Z, true),
+                (KeyCode::Z, false),
+                (KeyCode::W, true),
+                (KeyCode::W, false),
+                (KeyCode::LEFTSHIFT, true),
+                (KeyCode::KEY_1, true),
+                (KeyCode::KEY_1, false),
+                (KeyCode::LEFTSHIFT, false),
+                (KeyCode::KEY_1, true),
+                (KeyCode::KEY_1, false),
+                (KeyCode::KEY_2, true),
+                (KeyCode::KEY_2, false),
+            ]
+        );
+
+        // No keymap -> US QWERTY fallback
+        let mut us = MockBackend::new();
+        us.type_text("zZ").expect("type US fallback");
+        assert_eq!(
+            us.events,
+            vec![
+                (KeyCode::Z, true),
+                (KeyCode::Z, false),
+                (KeyCode::LEFTSHIFT, true),
+                (KeyCode::Z, true),
+                (KeyCode::Z, false),
+                (KeyCode::LEFTSHIFT, false),
+            ]
+        );
     }
 }

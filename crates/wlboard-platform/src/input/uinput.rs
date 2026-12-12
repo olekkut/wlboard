@@ -6,13 +6,16 @@ use std::time::Instant;
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode as EvdevKeyCode};
 use tracing::{debug, warn};
-use wlboard_core::KeyCode;
+use wlboard_core::{KeyCode, LayoutDefinition};
 
+use crate::input::keymap::ActiveKeymap;
 use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT};
 
 pub struct UInputBackend {
     device: VirtualDevice,
     pressed: HashMap<KeyCode, Instant>,
+    system_keymap: Option<ActiveKeymap>,
+    layout_keymap: Option<ActiveKeymap>,
 }
 
 impl UInputBackend {
@@ -30,6 +33,8 @@ impl UInputBackend {
         Ok(Self {
             device,
             pressed: HashMap::new(),
+            system_keymap: None,
+            layout_keymap: None,
         })
     }
 
@@ -55,6 +60,24 @@ impl InputBackend for UInputBackend {
         self.emit_key(code, 0)?;
         self.pressed.remove(&code);
         Ok(())
+    }
+
+    fn apply_layout(&mut self, layout: &LayoutDefinition) -> Result<(), InputError> {
+        self.layout_keymap = Some(ActiveKeymap::from_layout(layout));
+        Ok(())
+    }
+
+    fn active_keymap(&self) -> Option<&ActiveKeymap> {
+        self.system_keymap
+            .as_ref()
+            .filter(|km| !km.is_empty())
+            .or(self.layout_keymap.as_ref())
+    }
+
+    fn set_system_keymap(&mut self, keymap: ActiveKeymap) {
+        if !keymap.is_empty() {
+            self.system_keymap = Some(keymap);
+        }
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {

@@ -7,6 +7,7 @@
 //! - True `wl_touch` multi-touch + `wl_pointer` + raw `wl_keyboard`
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,9 +66,9 @@ use wlboard_core::{
     WindowGeometry, apply_resize, clamp_move,
 };
 use wlboard_platform::{
-    InputManager, PlatformEvent, PlatformHandle, TrayState, disable_kde_lockscreen_mouse_override,
-    disable_kde_lockscreen_support, enable_kde_lockscreen_support, is_lockscreen_or_greeter_active,
-    open_directory_in_file_manager,
+    ActiveKeymap, InputManager, PlatformEvent, PlatformHandle, TrayState,
+    disable_kde_lockscreen_mouse_override, disable_kde_lockscreen_support,
+    enable_kde_lockscreen_support, is_lockscreen_or_greeter_active, open_directory_in_file_manager,
 };
 
 use crate::canvas::{UiRenderer, copy_pixmap_offset_to_argb8888, copy_pixmap_to_wayland_argb8888};
@@ -77,7 +78,8 @@ use crate::panel_editor::{
     PANEL_EDITOR_DEFAULT_HEIGHT, PANEL_EDITOR_DEFAULT_WIDTH, PanelEditorAction, PanelEditorView,
 };
 use crate::settings_view::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction, SettingsView,
+    KeyInputEvent, KeyText, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction,
+    SettingsView,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -350,8 +352,12 @@ struct WlboardRuntime {
     kb_drag: Option<KeyboardDragMode>,
     repeat: Option<RepeatState>,
     input_tracker: InputSurfaceTracker<ObjectId>,
+    physical_keymap: Option<ActiveKeymap>,
     physical_shift_held: bool,
+    physical_caps_lock: bool,
     physical_ctrl_held: bool,
+    physical_altgr_held: bool,
+    physical_group: usize,
     config_dirty_since: Option<Instant>,
     watchdog_deadline: Option<Instant>,
     armed_deadline: Option<Instant>,
@@ -527,8 +533,12 @@ pub fn run_wayland_app(
         kb_drag: None,
         repeat: None,
         input_tracker: InputSurfaceTracker::default(),
+        physical_keymap: None,
         physical_shift_held: false,
+        physical_caps_lock: false,
         physical_ctrl_held: false,
+        physical_altgr_held: false,
+        physical_group: 0,
         config_dirty_since: None,
         watchdog_deadline: None,
         armed_deadline: None,
@@ -861,6 +871,7 @@ impl WlboardRuntime {
         if self.input_tracker.on_surface_closed(surface_id) {
             self.physical_shift_held = false;
             self.physical_ctrl_held = false;
+            self.physical_altgr_held = false;
         }
     }
 
@@ -1493,25 +1504,44 @@ impl WlboardRuntime {
                     | GridKeyAction::FixedKey { keycode: kc } = resolved.grid.action
                         && !matches!(resolved.grid.role, KeyRole::Modifier(_))
                     {
-                        let shift = self.state.modifiers.effective_uppercase() || right_click;
+                        let shift = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::Shift)
+                            || right_click;
+                        let caps_lock = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::CapsLock);
+                        let altgr = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::AltGr);
                         let ctrl = self
                             .state
                             .modifiers
                             .is_active(wlboard_core::ModifierKind::Ctrl)
                             || self.physical_ctrl_held;
-                        let clip = if ctrl && kc == KeyCode::V {
+                        let layout_keymap = ActiveKeymap::from_layout(self.state.active_layout());
+                        let text =
+                            KeyText::from_keymap(Some(&layout_keymap), kc, shift, caps_lock, altgr);
+                        let clip = if ctrl && text.resolve_ctrl_shortcut(kc) == Some('v') {
                             self.clipboard.paste()
                         } else {
                             None
                         };
+                        let key_event = KeyInputEvent {
+                            code: kc,
+                            shift: self.state.modifiers.effective_uppercase() || right_click,
+                            ctrl,
+                            text,
+                            clipboard_text: clip.as_deref(),
+                        };
                         if self.settings_surface.is_some()
                             && self.settings_view.focused_field.is_some()
                         {
-                            let action = self.settings_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
+                            let action = self.settings_view.handle_key_event(
+                                key_event,
                                 &mut self.state,
                                 &self.preset_store,
                             );
@@ -1520,11 +1550,8 @@ impl WlboardRuntime {
                         }
                         if self.editor_surface.is_some() && self.editor_view.focused_field.is_some()
                         {
-                            let action = self.editor_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
+                            let action = self.editor_view.handle_key_event(
+                                key_event,
                                 &mut self.state,
                                 &self.panel_store,
                             );
@@ -2276,8 +2303,12 @@ impl SeatHandler for WlboardRuntime {
             && let Some(k) = self.wl_keyboard.take()
         {
             self.input_tracker.clear_keyboard_focus();
+            self.physical_keymap = None;
             self.physical_shift_held = false;
+            self.physical_caps_lock = false;
             self.physical_ctrl_held = false;
+            self.physical_altgr_held = false;
+            self.physical_group = 0;
             k.release();
         }
     }
@@ -2629,6 +2660,27 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
         qh: &QueueHandle<WlboardRuntime>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(
+                    format,
+                    wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)
+                ) && size > 0
+                {
+                    let max_bytes = u64::from(size.min(4 * 1024 * 1024));
+                    let mut buf = Vec::new();
+                    let mut file = std::fs::File::from(fd);
+                    if file.by_ref().take(max_bytes).read_to_end(&mut buf).is_ok() {
+                        let text = String::from_utf8_lossy(&buf);
+                        let mut keymap = ActiveKeymap::from_xkb_keymap(text.trim_end_matches('\0'));
+                        if !keymap.is_empty() {
+                            keymap.set_active_group(state.physical_group);
+                            state.input.set_system_keymap(keymap.clone());
+                            state.physical_keymap = Some(keymap);
+                            debug!("Loaded active Wayland XKB keymap ({size} bytes)");
+                        }
+                    }
+                }
+            }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.input_tracker.on_keyboard_enter(surface.id());
             }
@@ -2636,6 +2688,7 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                 if state.input_tracker.on_keyboard_leave(&surface.id()) {
                     state.physical_shift_held = false;
                     state.physical_ctrl_held = false;
+                    state.physical_altgr_held = false;
                 }
                 if state.is_editor_surface(&surface) && state.editor_view.has_active_text_edit() {
                     let action = state
@@ -2662,34 +2715,48 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                     state.physical_ctrl_held = pressed;
                     return;
                 }
+                if kc == KeyCode::RIGHTALT {
+                    state.physical_altgr_held = pressed;
+                    return;
+                }
                 if pressed {
                     let open = state.open_surfaces();
                     let Some(target) = state.input_tracker.keyboard_target(&open) else {
                         return;
                     };
-                    let clip = if state.physical_ctrl_held && kc == KeyCode::V {
+                    let text = KeyText::from_keymap(
+                        state.physical_keymap.as_ref(),
+                        kc,
+                        state.physical_shift_held,
+                        state.physical_caps_lock,
+                        state.physical_altgr_held,
+                    );
+                    let clip = if state.physical_ctrl_held
+                        && text.resolve_ctrl_shortcut(kc) == Some('v')
+                    {
                         state.clipboard.paste()
                     } else {
                         None
                     };
+                    let key_event = KeyInputEvent {
+                        code: kc,
+                        shift: state.physical_shift_held,
+                        ctrl: state.physical_ctrl_held,
+                        text,
+                        clipboard_text: clip.as_deref(),
+                    };
                     match target {
                         KeyboardInputTarget::Editor => {
-                            let action = state.editor_view.handle_key_input(
-                                kc,
-                                state.physical_shift_held,
-                                state.physical_ctrl_held,
-                                clip.as_deref(),
+                            let action = state.editor_view.handle_key_event(
+                                key_event,
                                 &mut state.state,
                                 &state.panel_store,
                             );
                             state.handle_editor_action(action, qh);
                         }
                         KeyboardInputTarget::Settings => {
-                            let action = state.settings_view.handle_key_input(
-                                kc,
-                                state.physical_shift_held,
-                                state.physical_ctrl_held,
-                                clip.as_deref(),
+                            let action = state.settings_view.handle_key_event(
+                                key_event,
                                 &mut state.state,
                                 &state.preset_store,
                             );
@@ -2698,9 +2765,26 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                     }
                 }
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                state.physical_shift_held = (mods_depressed & 1) != 0;
-                state.physical_ctrl_held = (mods_depressed & 4) != 0;
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                let active_mods = mods_depressed | mods_latched;
+                state.physical_shift_held = (active_mods & 1) != 0;
+                state.physical_caps_lock = (mods_locked & 2) != 0;
+                state.physical_ctrl_held = (active_mods & 4) != 0;
+                state.physical_altgr_held = (active_mods & 128) != 0;
+                let group = group as usize;
+                if state.physical_group != group {
+                    state.physical_group = group;
+                    if let Some(ref mut km) = state.physical_keymap {
+                        km.set_active_group(group);
+                        state.input.set_system_keymap(km.clone());
+                    }
+                }
             }
             _ => {}
         }

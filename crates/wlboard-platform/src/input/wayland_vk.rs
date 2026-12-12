@@ -10,8 +10,9 @@ use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wlboard_core::{KeyCode, LayoutDefinition};
 
+use crate::input::keymap::ActiveKeymap;
 use crate::input::xkb_keymap::build_xkb_keymap;
-use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT};
+use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT, type_text_with_keymap};
 
 pub struct WaylandVirtualKeyboardBackend {
     vk: ZwpVirtualKeyboardV1,
@@ -20,6 +21,7 @@ pub struct WaylandVirtualKeyboardBackend {
     depressed: u32,
     locked: u32,
     active_layout: String,
+    layout_keymap: ActiveKeymap,
 }
 
 impl WaylandVirtualKeyboardBackend {
@@ -35,6 +37,7 @@ impl WaylandVirtualKeyboardBackend {
             depressed: 0,
             locked: 0,
             active_layout: String::new(),
+            layout_keymap: ActiveKeymap::default(),
         };
         backend.apply_layout(initial_layout)?;
         Ok(backend)
@@ -101,7 +104,26 @@ impl InputBackend for WaylandVirtualKeyboardBackend {
         let keymap = build_xkb_keymap(layout);
         self.upload_keymap(&keymap)?;
         self.active_layout = layout.code.clone();
+        self.layout_keymap = ActiveKeymap::from_layout(layout);
         Ok(())
+    }
+
+    fn active_keymap(&self) -> Option<&ActiveKeymap> {
+        Some(&self.layout_keymap)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), InputError> {
+        let prev_depressed = self.depressed;
+        let prev_locked = self.locked;
+        if prev_depressed != 0 || prev_locked != 0 {
+            self.sync_modifiers(0, 0)?;
+        }
+        let keymap = self.layout_keymap.clone();
+        let res = type_text_with_keymap(self, Some(&keymap), text);
+        if prev_depressed != 0 || prev_locked != 0 {
+            let _ = self.sync_modifiers(prev_depressed, prev_locked);
+        }
+        res
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {

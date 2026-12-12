@@ -13,7 +13,7 @@ use wlboard_core::{
 };
 
 use crate::canvas::{TextAlign, UiRenderer};
-use crate::settings_view::evdev_to_ascii;
+use crate::settings_view::{KeyInputEvent, KeyText};
 
 pub const PANEL_EDITOR_DEFAULT_WIDTH: u32 = 960;
 pub const PANEL_EDITOR_DEFAULT_HEIGHT: u32 = 590;
@@ -910,6 +910,31 @@ impl PanelEditorView {
         state: &mut KeyboardState,
         panel_store: &PanelStore,
     ) -> PanelEditorAction {
+        self.handle_key_event(
+            KeyInputEvent {
+                code,
+                shift,
+                ctrl,
+                text: KeyText::FallbackUs,
+                clipboard_text,
+            },
+            state,
+            panel_store,
+        )
+    }
+
+    /// Feed a keymap-decoded key event into the focused inline field (or Delete on canvas).
+    pub fn handle_key_event(
+        &mut self,
+        event: KeyInputEvent<'_>,
+        state: &mut KeyboardState,
+        panel_store: &PanelStore,
+    ) -> PanelEditorAction {
+        let code = event.code;
+        let shift = event.shift;
+        let ctrl = event.ctrl;
+        let clipboard_text = event.clipboard_text;
+
         if self.focused_field.is_none() && self.active_edit.is_none() {
             // Allow Delete key on physical keyboard to delete selected key on canvas!
             if code == KeyCode::DELETE
@@ -939,8 +964,8 @@ impl PanelEditorView {
         }
 
         if ctrl {
-            match code {
-                KeyCode::A => {
+            match event.text.resolve_ctrl_shortcut(code) {
+                Some('a') => {
                     if let Some(edit) = self.ensure_active_edit() {
                         edit.select_all();
                         self.sync_edit_focus_fields();
@@ -948,7 +973,7 @@ impl PanelEditorView {
                     }
                     return PanelEditorAction::None;
                 }
-                KeyCode::C => {
+                Some('c') => {
                     let current = self.ensure_active_edit().map(|edit| edit.draft.clone());
                     if let Some(txt) = current
                         && !txt.is_empty()
@@ -958,7 +983,7 @@ impl PanelEditorView {
                     }
                     return PanelEditorAction::None;
                 }
-                KeyCode::X => {
+                Some('x') => {
                     let Some(copied) = self.ensure_active_edit().map(ActiveTextEdit::cut) else {
                         return PanelEditorAction::None;
                     };
@@ -969,7 +994,7 @@ impl PanelEditorView {
                     }
                     return PanelEditorAction::Redraw;
                 }
-                KeyCode::V => {
+                Some('v') => {
                     if let Some(clip) = clipboard_text
                         && let Some(edit) = self.ensure_active_edit()
                     {
@@ -1001,7 +1026,7 @@ impl PanelEditorView {
             }
             return PanelEditorAction::None;
         }
-        if let Some(ch) = evdev_to_ascii(code, shift) {
+        if let Some(ch) = event.text.resolve_char(code, shift) {
             let Some(edit) = self.ensure_active_edit() else {
                 return PanelEditorAction::None;
             };
@@ -2580,5 +2605,51 @@ mod tests {
                 text: "Hi there ".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn panel_editor_text_fields_decode_non_us_xkb_keymaps_and_us_fallback() {
+        let (_tmp, mut state, panel_store, mut editor) = make_editor_fixture("non_us");
+        let de_xkb = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AD06> = 29; <AD11> = 34; <AB01> = 52; <AD01> = 24;
+};
+xkb_symbols "pc+de" {
+    key <AD01> { symbols[Group1]= [ q, Q, at ] };
+    key <AD06> { symbols[Group1]= [ z, Z ] };
+    key <AD11> { symbols[Group1]= [ udiaeresis, Udiaeresis ] };
+    key <AB01> { symbols[Group1]= [ y, Y ] };
+};
+};
+"#;
+        let de = wlboard_platform::ActiveKeymap::from_xkb_keymap(de_xkb);
+
+        editor.begin_text_edit(EditorField::PanelName, &mut state, &panel_store);
+        editor.handle_key_input(KeyCode::A, false, true, None, &mut state, &panel_store);
+        for (kc, shift, altgr) in [
+            (KeyCode::Y, true, false),          // Z
+            (KeyCode::Z, false, false),         // y
+            (KeyCode::LEFTBRACE, false, false), // ü
+            (KeyCode::Q, false, true),          // @
+        ] {
+            let ev = KeyInputEvent {
+                code: kc,
+                shift,
+                ctrl: false,
+                text: KeyText::from_keymap(Some(&de), kc, shift, false, altgr),
+                clipboard_text: None,
+            };
+            assert_eq!(
+                editor.handle_key_event(ev, &mut state, &panel_store),
+                PanelEditorAction::Redraw
+            );
+        }
+        assert_eq!(editor.field_text(EditorField::PanelName), Some("Zyü@"));
+        assert_eq!(
+            editor.commit_text_edit(&mut state, &panel_store),
+            PanelEditorAction::PanelsChanged
+        );
+        assert_eq!(editor.editing_panel.name, "Zyü@");
     }
 }

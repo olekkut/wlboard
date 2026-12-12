@@ -8,7 +8,7 @@ use wlboard_core::{
     ACCENT_SWATCHES, AppConfig, AppearanceSettings, Color, ColorSlot, IconId, KeyCode,
     KeyboardState, KeycapStyle, Point, PresetStore, Rect, ThemeBase,
 };
-use wlboard_platform::{KdeLockscreenStatus, detect_kde_lockscreen_status};
+use wlboard_platform::{ActiveKeymap, KdeLockscreenStatus, detect_kde_lockscreen_status};
 
 use crate::canvas::{TextAlign, UiRenderer};
 
@@ -63,6 +63,72 @@ pub enum ToggleId {
     AltGrAmberHints,
     StickyModifierLock,
     StartMinimized,
+}
+
+/// Character decoded from an active XKB/X11 keymap or marked for US QWERTY fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyText {
+    /// Decoded through the active XKB/X11 keymap (`None` means the key produces no text
+    /// in the active keymap and must not fall back to US QWERTY).
+    Keymap(Option<char>),
+    /// No active keymap was available; fall back to US QWERTY `evdev_to_ascii`.
+    FallbackUs,
+}
+
+impl KeyText {
+    /// Decode a physical key event through an optional [`ActiveKeymap`], falling back to
+    /// [`Self::FallbackUs`] only when no non-empty keymap is available.
+    #[must_use]
+    pub fn from_keymap(
+        keymap: Option<&ActiveKeymap>,
+        code: KeyCode,
+        shift: bool,
+        caps_lock: bool,
+        altgr: bool,
+    ) -> Self {
+        match keymap.filter(|km| !km.is_empty()) {
+            Some(km) => Self::Keymap(km.decode_key(code, shift, caps_lock, altgr)),
+            None => Self::FallbackUs,
+        }
+    }
+
+    /// Resolve the printable character to insert into an inline text field.
+    #[must_use]
+    pub fn resolve_char(self, code: KeyCode, shift: bool) -> Option<char> {
+        match self {
+            Self::Keymap(Some(ch)) if !ch.is_control() => Some(ch),
+            Self::Keymap(_) => None,
+            Self::FallbackUs => evdev_to_ascii(code, shift),
+        }
+    }
+
+    /// Resolve a `Ctrl+<letter>` shortcut letter using the decoded character when available,
+    /// falling back to the physical evdev keycode so `Ctrl+A` works on non-US layouts too.
+    #[must_use]
+    pub fn resolve_ctrl_shortcut(self, code: KeyCode) -> Option<char> {
+        if let Self::Keymap(Some(ch)) = self
+            && ch.is_ascii_alphabetic()
+        {
+            return Some(ch.to_ascii_lowercase());
+        }
+        match code {
+            KeyCode::A => Some('a'),
+            KeyCode::C => Some('c'),
+            KeyCode::V => Some('v'),
+            KeyCode::X => Some('x'),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized key event routed into Settings and Panel Editor inline text inputs.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyInputEvent<'a> {
+    pub code: KeyCode,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub text: KeyText,
+    pub clipboard_text: Option<&'a str>,
 }
 
 /// Action dispatched when the user interacts with a Settings control.
@@ -567,6 +633,30 @@ impl SettingsView {
         state: &mut KeyboardState,
         preset_store: &PresetStore,
     ) -> SettingsAction {
+        self.handle_key_event(
+            KeyInputEvent {
+                code,
+                shift,
+                ctrl,
+                text: KeyText::FallbackUs,
+                clipboard_text,
+            },
+            state,
+            preset_store,
+        )
+    }
+
+    pub fn handle_key_event(
+        &mut self,
+        event: KeyInputEvent<'_>,
+        state: &mut KeyboardState,
+        preset_store: &PresetStore,
+    ) -> SettingsAction {
+        let code = event.code;
+        let shift = event.shift;
+        let ctrl = event.ctrl;
+        let clipboard_text = event.clipboard_text;
+
         if code == KeyCode::ESC && self.lang_picker_open {
             self.lang_picker_open = false;
             self.focused_field = None;
@@ -579,12 +669,12 @@ impl SettingsView {
 
         // Clipboard & Select-All shortcuts: Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V
         if ctrl {
-            match code {
-                KeyCode::A => {
+            match event.text.resolve_ctrl_shortcut(code) {
+                Some('a') => {
                     self.selection_all = true;
                     return SettingsAction::Redraw;
                 }
-                KeyCode::C => {
+                Some('c') => {
                     if let Some(txt) = self.focused_field_text().map(ToOwned::to_owned)
                         && !txt.is_empty()
                     {
@@ -593,7 +683,7 @@ impl SettingsView {
                     }
                     return SettingsAction::None;
                 }
-                KeyCode::X => {
+                Some('x') => {
                     let copied = self.focused_field_text().unwrap_or_default().to_owned();
                     match field {
                         FocusedField::PresetName => self.preset_name_input.clear(),
@@ -610,7 +700,7 @@ impl SettingsView {
                     }
                     return SettingsAction::Redraw;
                 }
-                KeyCode::V => {
+                Some('v') => {
                     if let Some(clip) = clipboard_text {
                         return self.paste_into_field(field, clip, state);
                     }
@@ -691,7 +781,7 @@ impl SettingsView {
             return SettingsAction::Redraw;
         }
 
-        let Some(ch) = evdev_to_ascii(code, shift) else {
+        let Some(ch) = event.text.resolve_char(code, shift) else {
             return SettingsAction::None;
         };
 
@@ -709,8 +799,8 @@ impl SettingsView {
 
         match field {
             FocusedField::PresetName => {
-                if self.preset_name_input.len() < 28
-                    && (ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '_')
+                if self.preset_name_input.chars().count() < 28
+                    && (ch.is_alphanumeric() || ch == ' ' || ch == '-' || ch == '_')
                 {
                     self.preset_name_input.push(ch);
                     return SettingsAction::Redraw;
@@ -735,7 +825,9 @@ impl SettingsView {
                 }
             }
             FocusedField::LanguageSearch => {
-                if self.lang_search_input.len() < 28 && (ch.is_ascii_alphanumeric() || ch == ' ') {
+                if self.lang_search_input.chars().count() < 28
+                    && (ch.is_alphanumeric() || ch == ' ')
+                {
                     self.lang_search_input.push(ch);
                     self.lang_picker_page = 0;
                     return SettingsAction::Redraw;
@@ -3224,4 +3316,158 @@ pub(crate) fn evdev_to_ascii(code: KeyCode, shift: bool) -> Option<char> {
     } else {
         ch
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use wlboard_core::{AppConfig, PanelStore};
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const DE_XKB: &str = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AD06> = 29; <AD11> = 34; <AB01> = 52; <AE12> = 21;
+};
+xkb_symbols "pc+de" {
+    key <AD06> { symbols[Group1]= [ z, Z ] };
+    key <AD11> { symbols[Group1]= [ udiaeresis, Udiaeresis ] };
+    key <AB01> { symbols[Group1]= [ y, Y ] };
+    key <AE12> { symbols[Group1]= [ dead_acute, dead_grave ] };
+};
+};
+"#;
+
+    const FR_XKB: &str = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AE01> = 10; <AE02> = 11; <AD01> = 24; <AD02> = 25; <AC01> = 38; <AB01> = 52;
+};
+xkb_symbols "pc+fr" {
+    key <AE01> { symbols[Group1]= [ ampersand, 1 ] };
+    key <AE02> { symbols[Group1]= [ eacute, 2 ] };
+    key <AD01> { symbols[Group1]= [ a, A ] };
+    key <AD02> { symbols[Group1]= [ z, Z ] };
+    key <AC01> { symbols[Group1]= [ q, Q ] };
+    key <AB01> { symbols[Group1]= [ w, W ] };
+};
+};
+"#;
+
+    #[test]
+    fn settings_text_fields_decode_german_qwertz_french_azerty_and_us_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_settings_keymap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _cleanup = TempDirGuard(dir.clone());
+        let preset_store = PresetStore::with_dir(dir.join("presets"));
+        let panel_store = PanelStore::with_dir(dir.join("panels"));
+        let mut state = KeyboardState::new(AppConfig::default(), &preset_store, &panel_store);
+        let mut view = SettingsView::new(&state.config.appearance);
+
+        // 1. German QWERTZ in PresetName: physical Y->z, Z->y, LEFTBRACE->ü, dead key ignored.
+        let de = ActiveKeymap::from_xkb_keymap(DE_XKB);
+        view.focused_field = Some(FocusedField::PresetName);
+        view.preset_name_input.clear();
+        for (kc, shift) in [
+            (KeyCode::Y, false),
+            (KeyCode::Z, false),
+            (KeyCode::LEFTBRACE, false),
+            (KeyCode::EQUAL, false), // dead_acute in DE must NOT fall back to US '='
+        ] {
+            let ev = KeyInputEvent {
+                code: kc,
+                shift,
+                ctrl: false,
+                text: KeyText::from_keymap(Some(&de), kc, shift, false, false),
+                clipboard_text: None,
+            };
+            let _ = view.handle_key_event(ev, &mut state, &preset_store);
+        }
+        assert_eq!(view.preset_name_input, "zyü");
+
+        // 2. French AZERTY in PresetName + HexColor + Ctrl+A on physical KeyCode::Q ('a').
+        let fr = ActiveKeymap::from_xkb_keymap(FR_XKB);
+        // Ctrl+A on AZERTY is physical KeyCode::Q -> selects all and replaces on next key!
+        let ctrl_a = KeyInputEvent {
+            code: KeyCode::Q,
+            shift: false,
+            ctrl: true,
+            text: KeyText::from_keymap(Some(&fr), KeyCode::Q, false, false, false),
+            clipboard_text: None,
+        };
+        assert_eq!(
+            view.handle_key_event(ctrl_a, &mut state, &preset_store),
+            SettingsAction::Redraw
+        );
+        assert!(view.selection_all);
+
+        for (kc, shift) in [
+            (KeyCode::Q, false),     // a
+            (KeyCode::A, false),     // q
+            (KeyCode::Z, false),     // w
+            (KeyCode::W, false),     // z
+            (KeyCode::KEY_2, false), // é
+            (KeyCode::KEY_1, true),  // 1
+        ] {
+            let ev = KeyInputEvent {
+                code: kc,
+                shift,
+                ctrl: false,
+                text: KeyText::from_keymap(Some(&fr), kc, shift, false, false),
+                clipboard_text: None,
+            };
+            let _ = view.handle_key_event(ev, &mut state, &preset_store);
+        }
+        assert_eq!(view.preset_name_input, "aqwzé1");
+
+        // HexColor on French AZERTY: Shift+KEY_1 produces '1', physical Q produces 'a' -> 'A'.
+        view.focused_field = Some(FocusedField::HexColor);
+        view.hex_input = "#".to_owned();
+        for (kc, shift) in [
+            (KeyCode::KEY_1, true),
+            (KeyCode::Q, false),
+            (KeyCode::KEY_2, true),
+        ] {
+            let ev = KeyInputEvent {
+                code: kc,
+                shift,
+                ctrl: false,
+                text: KeyText::from_keymap(Some(&fr), kc, shift, false, false),
+                clipboard_text: None,
+            };
+            let _ = view.handle_key_event(ev, &mut state, &preset_store);
+        }
+        assert_eq!(view.hex_input, "#1A2");
+
+        // 3. FallbackUs when no keymap is present: physical Y->y, Z->z.
+        view.focused_field = Some(FocusedField::PresetName);
+        view.preset_name_input.clear();
+        for kc in [KeyCode::Y, KeyCode::Z] {
+            let ev = KeyInputEvent {
+                code: kc,
+                shift: false,
+                ctrl: false,
+                text: KeyText::from_keymap(None, kc, false, false, false),
+                clipboard_text: None,
+            };
+            let _ = view.handle_key_event(ev, &mut state, &preset_store);
+        }
+        assert_eq!(view.preset_name_input, "yz");
+    }
 }

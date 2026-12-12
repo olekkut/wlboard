@@ -24,8 +24,9 @@ use wlboard_core::{
     WindowGeometry, apply_resize, clamp_move,
 };
 use wlboard_platform::{
-    InputManager, PlatformEvent, PlatformHandle, TrayState, disable_kde_lockscreen_mouse_override,
-    disable_kde_lockscreen_support, enable_kde_lockscreen_support, open_directory_in_file_manager,
+    ActiveKeymap, InputManager, PlatformEvent, PlatformHandle, TrayState,
+    disable_kde_lockscreen_mouse_override, disable_kde_lockscreen_support,
+    enable_kde_lockscreen_support, open_directory_in_file_manager,
 };
 use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::Event as X11Event;
@@ -44,7 +45,8 @@ use crate::panel_editor::{
     PANEL_EDITOR_DEFAULT_HEIGHT, PANEL_EDITOR_DEFAULT_WIDTH, PanelEditorAction, PanelEditorView,
 };
 use crate::settings_view::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction, SettingsView,
+    KeyInputEvent, KeyText, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction,
+    SettingsView,
 };
 use crate::wayland::LaunchOptions;
 
@@ -182,6 +184,7 @@ struct X11Runtime {
     hovered_toolbar: Option<KeyboardHit>,
     kb_drag: Option<X11KbDrag>,
     repeat: Option<RepeatState>,
+    x11_keymap: Option<ActiveKeymap>,
     config_dirty_since: Option<Instant>,
     watchdog_deadline: Option<Instant>,
     armed_deadline: Option<Instant>,
@@ -293,6 +296,7 @@ pub fn run_x11_app(
         hovered_toolbar: None,
         kb_drag: None,
         repeat: None,
+        x11_keymap: None,
         config_dirty_since: None,
         watchdog_deadline: None,
         armed_deadline: None,
@@ -301,6 +305,8 @@ pub fn run_x11_app(
         running: true,
         shutdown_flag,
     };
+
+    runtime.refresh_x11_keymap();
 
     if runtime.state.visible {
         runtime.create_keyboard_window();
@@ -765,6 +771,25 @@ impl X11Runtime {
         }
     }
 
+    fn refresh_x11_keymap(&mut self) {
+        let min_kc = self.conn.setup().min_keycode;
+        let max_kc = self.conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        if count == 0 {
+            return;
+        }
+        if let Ok(cookie) = self.conn.get_keyboard_mapping(min_kc, count)
+            && let Ok(reply) = cookie.reply()
+        {
+            let km =
+                ActiveKeymap::from_x11_mapping(min_kc, reply.keysyms_per_keycode, &reply.keysyms);
+            if !km.is_empty() {
+                self.input.set_system_keymap(km.clone());
+                self.x11_keymap = Some(km);
+            }
+        }
+    }
+
     fn destroy_editor_window(&mut self) {
         if let Some(slot) = self.editor_win.take() {
             self.destroy_window_slot(slot);
@@ -1148,15 +1173,34 @@ impl X11Runtime {
                     self.handle_editor_action(action);
                 }
             }
+            X11Event::MappingNotify(_) => {
+                self.refresh_x11_keymap();
+            }
             X11Event::KeyPress(e) => {
                 // On Linux Xorg & XWayland, X11 keycode = evdev keycode + 8.
                 let kc = KeyCode(u16::from(e.detail).saturating_sub(8));
                 let shift = e.state.contains(KeyButMask::SHIFT);
+                let caps_lock = e.state.contains(KeyButMask::LOCK);
                 let ctrl = e.state.contains(KeyButMask::CONTROL);
-                let clip = if ctrl && kc == KeyCode::V {
+                let altgr = e.state.contains(KeyButMask::MOD5);
+                let group = ((u16::from(e.state) >> 13) & 0x3) as usize;
+                let text = match self.x11_keymap.as_ref().filter(|km| !km.is_empty()) {
+                    Some(km) => {
+                        KeyText::Keymap(km.decode_key_in_group(group, kc, shift, caps_lock, altgr))
+                    }
+                    None => KeyText::FallbackUs,
+                };
+                let clip = if ctrl && text.resolve_ctrl_shortcut(kc) == Some('v') {
                     self.clipboard.paste()
                 } else {
                     None
+                };
+                let key_event = KeyInputEvent {
+                    code: kc,
+                    shift,
+                    ctrl,
+                    text,
+                    clipboard_text: clip.as_deref(),
                 };
 
                 if self
@@ -1164,11 +1208,8 @@ impl X11Runtime {
                     .as_ref()
                     .is_some_and(|ed| ed.window == e.event)
                 {
-                    let action = self.editor_view.handle_key_input(
-                        kc,
-                        shift,
-                        ctrl,
-                        clip.as_deref(),
+                    let action = self.editor_view.handle_key_event(
+                        key_event,
                         &mut self.state,
                         &self.panel_store,
                     );
@@ -1178,11 +1219,8 @@ impl X11Runtime {
                     .as_ref()
                     .is_some_and(|s| s.window == e.event)
                 {
-                    let action = self.settings_view.handle_key_input(
-                        kc,
-                        shift,
-                        ctrl,
-                        clip.as_deref(),
+                    let action = self.settings_view.handle_key_event(
+                        key_event,
                         &mut self.state,
                         &self.preset_store,
                     );
@@ -1257,23 +1295,42 @@ impl X11Runtime {
                     | GridKeyAction::FixedKey { keycode: kc } = resolved.grid.action
                         && !matches!(resolved.grid.role, KeyRole::Modifier(_))
                     {
-                        let shift = self.state.modifiers.effective_uppercase() || right_click;
+                        let shift = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::Shift)
+                            || right_click;
+                        let caps_lock = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::CapsLock);
+                        let altgr = self
+                            .state
+                            .modifiers
+                            .is_active(wlboard_core::ModifierKind::AltGr);
                         let ctrl = self
                             .state
                             .modifiers
                             .is_active(wlboard_core::ModifierKind::Ctrl);
-                        let clip = if ctrl && kc == KeyCode::V {
+                        let layout_keymap = ActiveKeymap::from_layout(self.state.active_layout());
+                        let text =
+                            KeyText::from_keymap(Some(&layout_keymap), kc, shift, caps_lock, altgr);
+                        let clip = if ctrl && text.resolve_ctrl_shortcut(kc) == Some('v') {
                             self.clipboard.paste()
                         } else {
                             None
                         };
+                        let key_event = KeyInputEvent {
+                            code: kc,
+                            shift: self.state.modifiers.effective_uppercase() || right_click,
+                            ctrl,
+                            text,
+                            clipboard_text: clip.as_deref(),
+                        };
                         if self.settings_win.is_some() && self.settings_view.focused_field.is_some()
                         {
-                            let action = self.settings_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
+                            let action = self.settings_view.handle_key_event(
+                                key_event,
                                 &mut self.state,
                                 &self.preset_store,
                             );
@@ -1281,11 +1338,8 @@ impl X11Runtime {
                             return;
                         }
                         if self.editor_win.is_some() && self.editor_view.focused_field.is_some() {
-                            let action = self.editor_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
+                            let action = self.editor_view.handle_key_event(
+                                key_event,
                                 &mut self.state,
                                 &self.panel_store,
                             );

@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 use wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1;
-use wlboard_core::{KeyCode, ModifierKind};
+use wlboard_core::{KeyCode, LayoutDefinition, ModifierKind};
 
+use crate::input::keymap::ActiveKeymap;
 use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT};
 
 /// Standard modifier map advertised via `zwp_input_method_context_v1::modifiers_map`.
@@ -354,6 +355,19 @@ impl InputBackend for WaylandInputMethodBackend {
             return fb.sync_modifiers(depressed, locked);
         }
         Ok(())
+    }
+
+    fn apply_layout(&mut self, layout: &LayoutDefinition) -> Result<(), InputError> {
+        if let Some(ref mut fb) = self.fallback {
+            return fb.apply_layout(layout);
+        }
+        Ok(())
+    }
+
+    fn set_system_keymap(&mut self, keymap: ActiveKeymap) {
+        if let Some(ref mut fb) = self.fallback {
+            fb.set_system_keymap(keymap);
+        }
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {
