@@ -288,6 +288,17 @@ impl KeyboardState {
         };
     }
 
+    fn consume_one_shot_before_emission(&mut self, cmds: &mut Vec<InputCommand>) {
+        let consumed = self.modifiers.consume_one_shot();
+        if !consumed.release_codes.is_empty() {
+            for c in consumed.release_codes {
+                cmds.push(InputCommand::Release(c));
+            }
+            let (depressed, locked) = self.modifiers.xkb_masks();
+            cmds.push(InputCommand::SyncModifiers { depressed, locked });
+        }
+    }
+
     /// Handle key press on a resolved 2D grid key and emit pure `InputCommand`s.
     pub fn press_grid_key(
         &mut self,
@@ -336,6 +347,7 @@ impl KeyboardState {
                         chording_used: false,
                     },
                 );
+                self.consume_one_shot_before_emission(&mut cmds);
                 cmds.push(InputCommand::TypeText(text.clone()));
             }
             GridKeyAction::Shortcut { modifiers, keycode } => {
@@ -349,6 +361,7 @@ impl KeyboardState {
                         chording_used: false,
                     },
                 );
+                self.consume_one_shot_before_emission(&mut cmds);
                 cmds.push(InputCommand::Shortcut {
                     modifiers: modifiers.clone(),
                     keycode: *keycode,
@@ -636,5 +649,226 @@ mod tests {
         assert!(sym_page.keys.iter().any(|k| k.label == "ABC"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn latch_one_shot(state: &mut KeyboardState, kind: ModifierKind, at: Instant) {
+        state.modifiers.begin_hold(kind);
+        state.modifiers.end_hold(kind, false, true, at);
+        assert_eq!(state.modifiers.level(kind), crate::ModifierLevel::OneShot);
+    }
+
+    fn make_resolved_action_key(id: &str, action: GridKeyAction) -> ResolvedGridKey {
+        let reg = LayoutRegistry::new();
+        ResolvedGridKey::resolve(
+            crate::panel::GridKeySpec {
+                id: id.to_owned(),
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                action,
+                role: KeyRole::Action,
+                label: id.to_owned(),
+                shift_label: String::new(),
+                icon: None,
+                symbol_icon: None,
+                color_override: None,
+            },
+            reg.get("en"),
+        )
+    }
+
+    #[test]
+    fn shortcut_consumes_and_releases_latched_one_shot_modifiers_before_emitting() {
+        let pstore = PresetStore::with_dir(std::env::temp_dir().join("wlboard_state_b10_empty1"));
+        let panstore = PanelStore::with_dir(std::env::temp_dir().join("wlboard_panels_b10_empty1"));
+        let mut state = KeyboardState::new(AppConfig::default(), &pstore, &panstore);
+        let copy_key = make_resolved_action_key(
+            "copy",
+            GridKeyAction::Shortcut {
+                modifiers: vec![ModifierKind::Ctrl],
+                keycode: KeyCode::C,
+            },
+        );
+
+        let t0 = Instant::now();
+        for kind in [
+            ModifierKind::Shift,
+            ModifierKind::Ctrl,
+            ModifierKind::Alt,
+            ModifierKind::AltGr,
+            ModifierKind::Super,
+        ] {
+            latch_one_shot(&mut state, kind, t0);
+            let cmds = state.press_grid_key(ContactId::Pointer, &copy_key, false);
+
+            let shortcut_pos = cmds
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c,
+                        InputCommand::Shortcut {
+                            modifiers,
+                            keycode: KeyCode::C
+                        } if modifiers == &[ModifierKind::Ctrl]
+                    )
+                })
+                .expect("Shortcut command must be emitted");
+            let release_pos = cmds
+                .iter()
+                .position(|c| *c == InputCommand::Release(kind.keycode()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected Release({:?}) for latched {kind:?}",
+                        kind.keycode()
+                    )
+                });
+            let sync_pos = cmds
+                .iter()
+                .position(|c| {
+                    *c == InputCommand::SyncModifiers {
+                        depressed: 0,
+                        locked: 0,
+                    }
+                })
+                .expect("expected SyncModifiers clearing depressed mask before Shortcut");
+
+            assert!(
+                release_pos < shortcut_pos,
+                "Release({:?}) must occur before Shortcut",
+                kind.keycode()
+            );
+            assert!(
+                sync_pos < shortcut_pos,
+                "SyncModifiers(0, 0) must occur before Shortcut"
+            );
+            assert_eq!(state.modifiers.level(kind), crate::ModifierLevel::Off);
+            assert!(!state.modifiers.is_active(kind));
+
+            let _ = state.release_contact(ContactId::Pointer, t0);
+            assert_eq!(state.modifiers.level(kind), crate::ModifierLevel::Off);
+        }
+    }
+
+    #[test]
+    fn text_snippet_consumes_and_releases_latched_one_shot_modifiers_before_emitting() {
+        let pstore = PresetStore::with_dir(std::env::temp_dir().join("wlboard_state_b10_empty2"));
+        let panstore = PanelStore::with_dir(std::env::temp_dir().join("wlboard_panels_b10_empty2"));
+        let mut state = KeyboardState::new(AppConfig::default(), &pstore, &panstore);
+        let snippet_key = make_resolved_action_key(
+            "email",
+            GridKeyAction::TextSnippet {
+                text: "hello@example.com".to_owned(),
+            },
+        );
+
+        let t0 = Instant::now();
+        latch_one_shot(&mut state, ModifierKind::Shift, t0);
+        latch_one_shot(&mut state, ModifierKind::AltGr, t0);
+
+        let cmds = state.press_grid_key(ContactId::Pointer, &snippet_key, false);
+        let type_pos = cmds
+            .iter()
+            .position(|c| *c == InputCommand::TypeText("hello@example.com".to_owned()))
+            .expect("TypeText command must be emitted");
+        let shift_rel_pos = cmds
+            .iter()
+            .position(|c| *c == InputCommand::Release(KeyCode::LEFTSHIFT))
+            .expect("latched Shift must be released");
+        let altgr_rel_pos = cmds
+            .iter()
+            .position(|c| *c == InputCommand::Release(KeyCode::RIGHTALT))
+            .expect("latched AltGr must be released");
+        let sync_pos = cmds
+            .iter()
+            .position(|c| {
+                *c == InputCommand::SyncModifiers {
+                    depressed: 0,
+                    locked: 0,
+                }
+            })
+            .expect("SyncModifiers must clear depressed modifiers before TypeText");
+
+        assert!(shift_rel_pos < type_pos);
+        assert!(altgr_rel_pos < type_pos);
+        assert!(sync_pos < type_pos);
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Shift),
+            crate::ModifierLevel::Off
+        );
+        assert_eq!(
+            state.modifiers.level(ModifierKind::AltGr),
+            crate::ModifierLevel::Off
+        );
+
+        let _ = state.release_contact(ContactId::Pointer, t0);
+        assert!(!state.modifiers.is_active(ModifierKind::Shift));
+        assert!(!state.modifiers.is_active(ModifierKind::AltGr));
+    }
+
+    #[test]
+    fn shortcut_and_text_snippet_preserve_locked_modifiers_while_clearing_one_shot() {
+        let pstore = PresetStore::with_dir(std::env::temp_dir().join("wlboard_state_b10_empty3"));
+        let panstore = PanelStore::with_dir(std::env::temp_dir().join("wlboard_panels_b10_empty3"));
+        let mut state = KeyboardState::new(AppConfig::default(), &pstore, &panstore);
+        let t0 = Instant::now();
+
+        // Double-tap Shift into Locked state, and single-tap Alt into OneShot state.
+        state.modifiers.begin_hold(ModifierKind::Shift);
+        state
+            .modifiers
+            .end_hold(ModifierKind::Shift, false, true, t0);
+        state.modifiers.begin_hold(ModifierKind::Shift);
+        state.modifiers.end_hold(
+            ModifierKind::Shift,
+            false,
+            true,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Shift),
+            crate::ModifierLevel::Locked
+        );
+        latch_one_shot(&mut state, ModifierKind::Alt, t0);
+
+        let copy_key = make_resolved_action_key(
+            "copy",
+            GridKeyAction::Shortcut {
+                modifiers: vec![ModifierKind::Ctrl],
+                keycode: KeyCode::C,
+            },
+        );
+        let cmds = state.press_grid_key(ContactId::Pointer, &copy_key, false);
+        assert!(cmds.contains(&InputCommand::Release(KeyCode::LEFTALT)));
+        assert!(!cmds.contains(&InputCommand::Release(KeyCode::LEFTSHIFT)));
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Alt),
+            crate::ModifierLevel::Off
+        );
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Shift),
+            crate::ModifierLevel::Locked
+        );
+        let _ = state.release_contact(ContactId::Pointer, t0);
+
+        // Also check TextSnippet keeps Locked Shift intact while releasing OneShot Ctrl.
+        latch_one_shot(&mut state, ModifierKind::Ctrl, t0);
+        let snippet_key = make_resolved_action_key(
+            "greet",
+            GridKeyAction::TextSnippet {
+                text: "hi".to_owned(),
+            },
+        );
+        let cmds = state.press_grid_key(ContactId::Pointer, &snippet_key, false);
+        assert!(cmds.contains(&InputCommand::Release(KeyCode::LEFTCTRL)));
+        assert!(!cmds.contains(&InputCommand::Release(KeyCode::LEFTSHIFT)));
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Ctrl),
+            crate::ModifierLevel::Off
+        );
+        assert_eq!(
+            state.modifiers.level(ModifierKind::Shift),
+            crate::ModifierLevel::Locked
+        );
     }
 }
