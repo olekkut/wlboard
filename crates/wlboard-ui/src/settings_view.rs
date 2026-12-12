@@ -8,9 +8,14 @@ use wlboard_core::{
     ACCENT_SWATCHES, AppConfig, AppearanceSettings, Color, ColorSlot, IconId, KeyCode,
     KeyboardState, KeycapStyle, Point, PresetStore, Rect, ThemeBase,
 };
-use wlboard_platform::{ActiveKeymap, KdeLockscreenStatus, detect_kde_lockscreen_status};
+use wlboard_platform::{KdeLockscreenStatus, detect_kde_lockscreen_status};
 
 use crate::canvas::{TextAlign, UiRenderer};
+pub use crate::text_field::{KeyInputEvent, KeyText};
+use crate::text_field::{
+    TextField, TextFieldConfig, TextFieldOutcome, TextFieldRender, TextFieldStyle,
+    render_text_field,
+};
 
 pub const SETTINGS_DEFAULT_WIDTH: u32 = 720;
 pub const SETTINGS_DEFAULT_HEIGHT: u32 = 640;
@@ -63,72 +68,6 @@ pub enum ToggleId {
     AltGrAmberHints,
     StickyModifierLock,
     StartMinimized,
-}
-
-/// Character decoded from an active XKB/X11 keymap or marked for US QWERTY fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyText {
-    /// Decoded through the active XKB/X11 keymap (`None` means the key produces no text
-    /// in the active keymap and must not fall back to US QWERTY).
-    Keymap(Option<char>),
-    /// No active keymap was available; fall back to US QWERTY `evdev_to_ascii`.
-    FallbackUs,
-}
-
-impl KeyText {
-    /// Decode a physical key event through an optional [`ActiveKeymap`], falling back to
-    /// [`Self::FallbackUs`] only when no non-empty keymap is available.
-    #[must_use]
-    pub fn from_keymap(
-        keymap: Option<&ActiveKeymap>,
-        code: KeyCode,
-        shift: bool,
-        caps_lock: bool,
-        altgr: bool,
-    ) -> Self {
-        match keymap.filter(|km| !km.is_empty()) {
-            Some(km) => Self::Keymap(km.decode_key(code, shift, caps_lock, altgr)),
-            None => Self::FallbackUs,
-        }
-    }
-
-    /// Resolve the printable character to insert into an inline text field.
-    #[must_use]
-    pub fn resolve_char(self, code: KeyCode, shift: bool) -> Option<char> {
-        match self {
-            Self::Keymap(Some(ch)) if !ch.is_control() => Some(ch),
-            Self::Keymap(_) => None,
-            Self::FallbackUs => evdev_to_ascii(code, shift),
-        }
-    }
-
-    /// Resolve a `Ctrl+<letter>` shortcut letter using the decoded character when available,
-    /// falling back to the physical evdev keycode so `Ctrl+A` works on non-US layouts too.
-    #[must_use]
-    pub fn resolve_ctrl_shortcut(self, code: KeyCode) -> Option<char> {
-        if let Self::Keymap(Some(ch)) = self
-            && ch.is_ascii_alphabetic()
-        {
-            return Some(ch.to_ascii_lowercase());
-        }
-        match code {
-            KeyCode::A => Some('a'),
-            KeyCode::C => Some('c'),
-            KeyCode::V => Some('v'),
-            KeyCode::X => Some('x'),
-            _ => None,
-        }
-    }
-}
-
-/// Normalized key event routed into Settings and Panel Editor inline text inputs.
-#[derive(Debug, Clone, Copy)]
-pub struct KeyInputEvent<'a> {
-    pub code: KeyCode,
-    pub shift: bool,
-    pub ctrl: bool,
-    pub text: KeyText,
-    pub clipboard_text: Option<&'a str>,
 }
 
 /// Action dispatched when the user interacts with a Settings control.
@@ -200,6 +139,34 @@ enum ControlHit {
     QuitButton,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveSettingsEdit {
+    field: FocusedField,
+    text: TextField,
+}
+
+impl ActiveSettingsEdit {
+    fn new(field: FocusedField, initial: String) -> Self {
+        let config = match field {
+            FocusedField::PresetName => TextFieldConfig::preset_name(),
+            FocusedField::HexColor => TextFieldConfig::hex_color(),
+            FocusedField::LanguageSearch => TextFieldConfig::language_search(),
+        };
+        Self {
+            field,
+            text: TextField::new(initial, config),
+        }
+    }
+}
+
+struct SettingsTextFieldSpec<'a> {
+    field: FocusedField,
+    rect: Rect,
+    placeholder: Option<&'a str>,
+    style: TextFieldStyle,
+    hit: ControlHit,
+}
+
 /// Complete state for the built-in `Customize wlboard` Settings & Presets window.
 #[derive(Debug, Clone)]
 pub struct SettingsView {
@@ -219,6 +186,7 @@ pub struct SettingsView {
     pub kde_lockscreen_status: KdeLockscreenStatus,
     pub width: f32,
     pub height: f32,
+    active_edit: Option<ActiveSettingsEdit>,
     active_drag: Option<ActiveDrag>,
     hits: Vec<(Rect, ControlHit)>,
 }
@@ -250,6 +218,7 @@ impl SettingsView {
             kde_lockscreen_status: detect_kde_lockscreen_status(),
             width: SETTINGS_DEFAULT_WIDTH as f32,
             height: SETTINGS_DEFAULT_HEIGHT as f32,
+            active_edit: None,
             active_drag: None,
             hits: Vec::new(),
         }
@@ -263,6 +232,86 @@ impl SettingsView {
         let color = appearance.colors.get(self.selected_slot);
         self.hsv = color.to_hsv();
         self.hex_input = color.to_hex();
+        if let Some(ref mut active) = self.active_edit
+            && active.field == FocusedField::HexColor
+        {
+            active.text.begin_edit(self.hex_input.clone());
+        }
+    }
+
+    fn field_value(&self, field: FocusedField) -> &str {
+        match field {
+            FocusedField::PresetName => &self.preset_name_input,
+            FocusedField::HexColor => &self.hex_input,
+            FocusedField::LanguageSearch => &self.lang_search_input,
+        }
+    }
+
+    fn field_value_mut(&mut self, field: FocusedField) -> &mut String {
+        match field {
+            FocusedField::PresetName => &mut self.preset_name_input,
+            FocusedField::HexColor => &mut self.hex_input,
+            FocusedField::LanguageSearch => &mut self.lang_search_input,
+        }
+    }
+
+    fn focus_field(&mut self, field: FocusedField) {
+        let current = self.field_value(field).to_owned();
+        if let Some(ref mut edit) = self.active_edit
+            && edit.field == field
+            && edit.text.text() == current
+        {
+            edit.text.clear_selection();
+        } else {
+            self.active_edit = Some(ActiveSettingsEdit::new(field, current));
+        }
+        self.sync_edit_to_fields();
+    }
+
+    fn clear_focus(&mut self) {
+        self.active_edit = None;
+        self.focused_field = None;
+        self.selection_all = false;
+    }
+
+    fn ensure_active_edit(&mut self) -> Option<&mut ActiveSettingsEdit> {
+        let field = self.focused_field?;
+        let current = self.field_value(field).to_owned();
+        let needs_init = self
+            .active_edit
+            .as_ref()
+            .is_none_or(|edit| edit.field != field);
+        if needs_init {
+            let mut edit = ActiveSettingsEdit::new(field, current);
+            if self.selection_all {
+                edit.text.select_all();
+            }
+            self.active_edit = Some(edit);
+        } else if let Some(ref mut edit) = self.active_edit {
+            if edit.text.text() != current {
+                edit.text.set_text(current);
+            }
+            if self.selection_all && !edit.text.is_all_selected() {
+                edit.text.select_all();
+            } else if !self.selection_all && edit.text.is_all_selected() {
+                edit.text.clear_selection();
+            }
+        }
+        self.active_edit.as_mut()
+    }
+
+    fn sync_edit_to_fields(&mut self) {
+        if let Some(ref edit) = self.active_edit {
+            let field = edit.field;
+            let text = edit.text.text().to_owned();
+            let all_selected = edit.text.is_all_selected();
+            *self.field_value_mut(field) = text;
+            self.focused_field = Some(field);
+            self.selection_all = all_selected;
+        } else {
+            self.focused_field = None;
+            self.selection_all = false;
+        }
     }
 
     /// Returns true if `p` hovers an empty header area suitable for showing a grab cursor.
@@ -286,20 +335,22 @@ impl SettingsView {
             .map(|(_, h)| h.clone());
 
         let Some(hit) = hit else {
-            self.focused_field = None;
-            self.selection_all = false;
+            self.clear_focus();
             return SettingsAction::StartWindowMove;
         };
 
         self.status_message = None;
         self.status_folder = None;
+        if let Some(ref mut edit) = self.active_edit {
+            edit.text.clear_selection();
+        }
         self.selection_all = false;
 
         match hit {
             ControlHit::Tab(t) => {
                 self.tab = t;
                 self.lang_picker_open = false;
-                self.focused_field = None;
+                self.clear_focus();
                 if t == SettingsTab::Behavior {
                     self.refresh_system_status();
                 }
@@ -311,6 +362,11 @@ impl SettingsView {
                     state.config.appearance = preset.appearance;
                     state.config.active_preset = Some(preset.name.clone());
                     self.preset_name_input = preset.name.clone();
+                    if let Some(ref mut edit) = self.active_edit
+                        && edit.field == FocusedField::PresetName
+                    {
+                        edit.text.begin_edit(self.preset_name_input.clone());
+                    }
                     self.sync_from_appearance(&state.config.appearance);
                     self.status_message = Some(format!("Loaded preset \"{}\"", preset.name));
                     return SettingsAction::ConfigChanged;
@@ -318,7 +374,7 @@ impl SettingsView {
                 SettingsAction::Redraw
             }
             ControlHit::PresetNameInput => {
-                self.focused_field = Some(FocusedField::PresetName);
+                self.focus_field(FocusedField::PresetName);
                 SettingsAction::Redraw
             }
             ControlHit::CopyPresetName => {
@@ -335,7 +391,7 @@ impl SettingsView {
                 let name = self.preset_name_input.trim().to_owned();
                 if name.is_empty() {
                     self.status_message = Some("Enter a preset name first".to_owned());
-                    self.focused_field = Some(FocusedField::PresetName);
+                    self.focus_field(FocusedField::PresetName);
                     return SettingsAction::Redraw;
                 }
                 match preset_store.save(&name, &state.config.appearance) {
@@ -401,24 +457,24 @@ impl SettingsView {
             }
             ControlHit::ColorSlotChip(slot) => {
                 self.selected_slot = slot;
-                self.focused_field = None;
+                self.clear_focus();
                 self.sync_from_appearance(&state.config.appearance);
                 SettingsAction::Redraw
             }
             ControlHit::SvSquare(rect) => {
-                self.focused_field = None;
+                self.clear_focus();
                 self.active_drag = Some(ActiveDrag::SvSquare(rect));
                 self.apply_sv_drag(p, rect, state);
                 SettingsAction::ConfigChanged
             }
             ControlHit::HueBar(rect) => {
-                self.focused_field = None;
+                self.clear_focus();
                 self.active_drag = Some(ActiveDrag::HueBar(rect));
                 self.apply_hue_drag(p, rect, state);
                 SettingsAction::ConfigChanged
             }
             ControlHit::HexInput => {
-                self.focused_field = Some(FocusedField::HexColor);
+                self.focus_field(FocusedField::HexColor);
                 SettingsAction::Redraw
             }
             ControlHit::CopyHex => {
@@ -427,7 +483,7 @@ impl SettingsView {
                 SettingsAction::CopyText(text)
             }
             ControlHit::Slider(id, rect) => {
-                self.focused_field = None;
+                self.clear_focus();
                 self.active_drag = Some(ActiveDrag::Slider(id, rect));
                 self.apply_slider_drag(id, p, rect, state);
                 SettingsAction::ConfigChanged
@@ -537,16 +593,16 @@ impl SettingsView {
                 self.lang_picker_open = true;
                 self.lang_search_input.clear();
                 self.lang_picker_page = 0;
-                self.focused_field = Some(FocusedField::LanguageSearch);
+                self.focus_field(FocusedField::LanguageSearch);
                 SettingsAction::Redraw
             }
             ControlHit::CloseLangPicker => {
                 self.lang_picker_open = false;
-                self.focused_field = None;
+                self.clear_focus();
                 SettingsAction::Redraw
             }
             ControlHit::LangSearchInput => {
-                self.focused_field = Some(FocusedField::LanguageSearch);
+                self.focus_field(FocusedField::LanguageSearch);
                 SettingsAction::Redraw
             }
             ControlHit::LangPickerToggle(code) => {
@@ -652,253 +708,154 @@ impl SettingsView {
         state: &mut KeyboardState,
         preset_store: &PresetStore,
     ) -> SettingsAction {
-        let code = event.code;
-        let shift = event.shift;
-        let ctrl = event.ctrl;
-        let clipboard_text = event.clipboard_text;
-
-        if code == KeyCode::ESC && self.lang_picker_open {
+        if event.code == KeyCode::ESC && self.lang_picker_open {
             self.lang_picker_open = false;
-            self.focused_field = None;
-            self.selection_all = false;
+            self.clear_focus();
             return SettingsAction::Redraw;
         }
         let Some(field) = self.focused_field else {
             return SettingsAction::None;
         };
-
-        // Clipboard & Select-All shortcuts: Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V
-        if ctrl {
-            match event.text.resolve_ctrl_shortcut(code) {
-                Some('a') => {
-                    self.selection_all = true;
-                    return SettingsAction::Redraw;
-                }
-                Some('c') => {
-                    if let Some(txt) = self.focused_field_text().map(ToOwned::to_owned)
-                        && !txt.is_empty()
-                    {
-                        self.status_message = Some(format!("Copied \"{txt}\" to clipboard"));
-                        return SettingsAction::CopyText(txt);
-                    }
-                    return SettingsAction::None;
-                }
-                Some('x') => {
-                    let copied = self.focused_field_text().unwrap_or_default().to_owned();
-                    match field {
-                        FocusedField::PresetName => self.preset_name_input.clear(),
-                        FocusedField::HexColor => self.hex_input = "#".to_owned(),
-                        FocusedField::LanguageSearch => {
-                            self.lang_search_input.clear();
-                            self.lang_picker_page = 0;
-                        }
-                    }
-                    self.selection_all = false;
-                    if !copied.is_empty() {
-                        self.status_message = Some(format!("Cut \"{copied}\" to clipboard"));
-                        return SettingsAction::CopyText(copied);
-                    }
-                    return SettingsAction::Redraw;
-                }
-                Some('v') => {
-                    if let Some(clip) = clipboard_text {
-                        return self.paste_into_field(field, clip, state);
-                    }
-                    return SettingsAction::None;
-                }
-                _ => return SettingsAction::None,
-            }
-        }
-
-        if code == KeyCode::ESC {
-            self.focused_field = None;
-            self.selection_all = false;
-            return SettingsAction::Redraw;
-        }
-        if code == KeyCode::BACKSPACE {
-            if self.selection_all {
-                match field {
-                    FocusedField::PresetName => self.preset_name_input.clear(),
-                    FocusedField::HexColor => self.hex_input = "#".to_owned(),
-                    FocusedField::LanguageSearch => {
-                        self.lang_search_input.clear();
-                        self.lang_picker_page = 0;
-                    }
-                }
-                self.selection_all = false;
-                return SettingsAction::Redraw;
-            }
-            match field {
-                FocusedField::PresetName => {
-                    self.preset_name_input.pop();
-                }
-                FocusedField::HexColor => {
-                    if self.hex_input.len() > 1 {
-                        self.hex_input.pop();
-                    }
-                }
-                FocusedField::LanguageSearch => {
-                    self.lang_search_input.pop();
-                    self.lang_picker_page = 0;
-                }
-            }
-            return SettingsAction::Redraw;
-        }
-        if code == KeyCode::ENTER {
-            self.selection_all = false;
-            match field {
-                FocusedField::PresetName => {
-                    let name = self.preset_name_input.trim().to_owned();
-                    if !name.is_empty()
-                        && let Ok(saved) = preset_store.save(&name, &state.config.appearance)
-                    {
-                        state.config.active_preset = Some(saved.name.clone());
-                        state.reload_presets(preset_store);
-                        let slug = PresetStore::sanitize_slug(&saved.name);
-                        self.status_message = Some(format!(
-                            "Saved \"{slug}.json\" in {}",
-                            preset_store.dir().display()
-                        ));
-                        self.status_folder = Some(preset_store.dir().to_path_buf());
-                        self.focused_field = None;
-                        return SettingsAction::ConfigChanged;
-                    }
-                }
-                FocusedField::HexColor => {
-                    if let Some(col) = Color::from_hex(&self.hex_input) {
-                        state.config.appearance.colors.set(self.selected_slot, col);
-                        state.config.active_preset = None;
-                        self.hsv = col.to_hsv();
-                        self.hex_input = col.to_hex();
-                        self.focused_field = None;
-                        return SettingsAction::ConfigChanged;
-                    }
-                }
-                FocusedField::LanguageSearch => {
-                    self.focused_field = None;
-                }
-            }
-            return SettingsAction::Redraw;
-        }
-
-        let Some(ch) = event.text.resolve_char(code, shift) else {
+        let Some(edit) = self.ensure_active_edit() else {
             return SettingsAction::None;
         };
+        let outcome = edit.text.handle_key_event(event);
+        self.sync_edit_to_fields();
 
-        if self.selection_all {
-            match field {
-                FocusedField::PresetName => self.preset_name_input.clear(),
-                FocusedField::HexColor => self.hex_input = "#".to_owned(),
-                FocusedField::LanguageSearch => {
-                    self.lang_search_input.clear();
+        match outcome {
+            TextFieldOutcome::Ignored => SettingsAction::None,
+            TextFieldOutcome::CursorOrSelectionChanged => SettingsAction::Redraw,
+            TextFieldOutcome::Copy(txt) => {
+                if !txt.is_empty() {
+                    self.status_message = Some(format!("Copied \"{txt}\" to clipboard"));
+                    SettingsAction::CopyText(txt)
+                } else {
+                    SettingsAction::None
+                }
+            }
+            TextFieldOutcome::Cut(txt) => {
+                if field == FocusedField::LanguageSearch {
                     self.lang_picker_page = 0;
                 }
-            }
-            self.selection_all = false;
-        }
-
-        match field {
-            FocusedField::PresetName => {
-                if self.preset_name_input.chars().count() < 28
-                    && (ch.is_alphanumeric() || ch == ' ' || ch == '-' || ch == '_')
-                {
-                    self.preset_name_input.push(ch);
-                    return SettingsAction::Redraw;
+                if !txt.is_empty() {
+                    self.status_message = Some(format!("Cut \"{txt}\" to clipboard"));
+                    SettingsAction::CopyText(txt)
+                } else {
+                    SettingsAction::Redraw
                 }
             }
-            FocusedField::HexColor => {
-                let upper = ch.to_ascii_uppercase();
-                if upper.is_ascii_hexdigit() && self.hex_input.len() < 7 {
-                    if !self.hex_input.starts_with('#') {
-                        self.hex_input.insert(0, '#');
-                    }
-                    self.hex_input.push(upper);
+            TextFieldOutcome::TextChanged => match field {
+                FocusedField::PresetName => SettingsAction::Redraw,
+                FocusedField::LanguageSearch => {
+                    self.lang_picker_page = 0;
+                    SettingsAction::Redraw
+                }
+                FocusedField::HexColor => {
                     if self.hex_input.len() == 7
                         && let Some(col) = Color::from_hex(&self.hex_input)
                     {
                         state.config.appearance.colors.set(self.selected_slot, col);
                         state.config.active_preset = None;
                         self.hsv = col.to_hsv();
+                        self.hex_input = col.to_hex();
+                        if let Some(ref mut active) = self.active_edit
+                            && active.field == FocusedField::HexColor
+                        {
+                            if active.text.text() != self.hex_input {
+                                active.text.set_text(self.hex_input.clone());
+                            }
+                            active.text.commit_snapshot();
+                        }
                         return SettingsAction::ConfigChanged;
                     }
-                    return SettingsAction::Redraw;
+                    SettingsAction::Redraw
                 }
-            }
-            FocusedField::LanguageSearch => {
-                if self.lang_search_input.chars().count() < 28
-                    && (ch.is_alphanumeric() || ch == ' ')
-                {
-                    self.lang_search_input.push(ch);
-                    self.lang_picker_page = 0;
-                    return SettingsAction::Redraw;
+            },
+            TextFieldOutcome::Commit => self.commit_focused_field(field, state, preset_store),
+            TextFieldOutcome::Cancel => {
+                if let Some(mut edit) = self.active_edit.take() {
+                    let reverted = edit.text.revert();
+                    *self.field_value_mut(edit.field) = reverted;
+                    if edit.field == FocusedField::LanguageSearch {
+                        self.lang_picker_page = 0;
+                    }
                 }
+                self.clear_focus();
+                SettingsAction::Redraw
             }
         }
-        SettingsAction::None
     }
 
-    fn paste_into_field(
+    fn commit_focused_field(
         &mut self,
         field: FocusedField,
-        clip: &str,
         state: &mut KeyboardState,
+        preset_store: &PresetStore,
     ) -> SettingsAction {
-        if self.selection_all {
-            match field {
-                FocusedField::PresetName => self.preset_name_input.clear(),
-                FocusedField::HexColor => self.hex_input = "#".to_owned(),
-                FocusedField::LanguageSearch => {
-                    self.lang_search_input.clear();
-                    self.lang_picker_page = 0;
-                }
-            }
-            self.selection_all = false;
-        }
         match field {
             FocusedField::PresetName => {
-                for ch in clip.chars() {
-                    if self.preset_name_input.len() >= 28 {
-                        break;
-                    }
-                    if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '_' {
-                        self.preset_name_input.push(ch);
-                    }
+                let name = self.preset_name_input.trim().to_owned();
+                if !name.is_empty()
+                    && let Ok(saved) = preset_store.save(&name, &state.config.appearance)
+                {
+                    state.config.active_preset = Some(saved.name.clone());
+                    state.reload_presets(preset_store);
+                    let slug = PresetStore::sanitize_slug(&saved.name);
+                    self.status_message = Some(format!(
+                        "Saved \"{slug}.json\" in {}",
+                        preset_store.dir().display()
+                    ));
+                    self.status_folder = Some(preset_store.dir().to_path_buf());
+                    self.preset_name_input = name;
+                    self.clear_focus();
+                    return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::Redraw
             }
             FocusedField::HexColor => {
-                let hex_digits: String = clip
-                    .chars()
-                    .filter(char::is_ascii_hexdigit)
-                    .take(6)
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-                if hex_digits.is_empty() {
-                    return SettingsAction::None;
-                }
-                self.hex_input = format!("#{hex_digits}");
                 if let Some(col) = Color::from_hex(&self.hex_input) {
                     state.config.appearance.colors.set(self.selected_slot, col);
                     state.config.active_preset = None;
                     self.hsv = col.to_hsv();
                     self.hex_input = col.to_hex();
+                    self.clear_focus();
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::Redraw
             }
             FocusedField::LanguageSearch => {
-                for ch in clip.chars() {
-                    if self.lang_search_input.len() >= 28 {
-                        break;
-                    }
-                    if ch.is_ascii_alphanumeric() || ch == ' ' {
-                        self.lang_search_input.push(ch);
-                    }
-                }
-                self.lang_picker_page = 0;
+                self.clear_focus();
                 SettingsAction::Redraw
             }
         }
+    }
+
+    fn draw_text_field(
+        &mut self,
+        renderer: &mut UiRenderer,
+        pixmap: &mut Pixmap,
+        spec: SettingsTextFieldSpec<'_>,
+        scale: f32,
+    ) -> Rect {
+        let fallback = self.field_value(spec.field);
+        let focused = self.focused_field == Some(spec.field);
+        let active = self
+            .active_edit
+            .as_ref()
+            .filter(|edit| focused && edit.field == spec.field && edit.text.text() == fallback)
+            .map(|edit| &edit.text);
+        let render = TextFieldRender::from_active_or_fallback(
+            spec.rect,
+            fallback,
+            active,
+            focused,
+            self.selection_all,
+            spec.placeholder,
+            spec.style,
+        );
+        let hit_rect = render_text_field(renderer, pixmap, &render, scale);
+        self.hits.push((hit_rect, spec.hit));
+        hit_rect
     }
 
     fn filtered_languages(&self, state: &KeyboardState) -> Vec<String> {
@@ -1334,61 +1291,34 @@ impl SettingsView {
         let save_w = 68.0;
         let del_w = 68.0;
         let input_w = (w - 24.0 - copy_w - save_w - del_w - 20.0).max(120.0);
-        let input_rect = Rect::new(x + 12.0, row_y, input_w, 26.0);
-        let name_focused = self.focused_field == Some(FocusedField::PresetName);
-        let name_selected =
-            name_focused && self.selection_all && !self.preset_name_input.is_empty();
-        UiRenderer::fill_rounded_rect(
+        let input_rect = self.draw_text_field(
+            renderer,
             pixmap,
-            input_rect,
-            6.0,
-            if name_selected {
-                pal.colors.accent.mix(pal.colors.window_bg, 0.55)
-            } else {
-                pal.colors.window_bg
+            SettingsTextFieldSpec {
+                field: FocusedField::PresetName,
+                rect: Rect::new(x + 12.0, row_y, input_w, 26.0),
+                placeholder: Some("Preset name (e.g. Midnight Cyan)"),
+                style: TextFieldStyle {
+                    bg: pal.colors.window_bg,
+                    border: card_border,
+                    focused_border: pal.colors.accent,
+                    selection_bg: pal.colors.accent.mix(pal.colors.window_bg, 0.55),
+                    text_color: pal.colors.text_icon,
+                    placeholder_color: pal.muted_text,
+                    corner_radius: 6.0,
+                    border_width: 1.0,
+                    focused_border_width: 1.8,
+                    font_size: 11.5,
+                    font_weight: 400,
+                    placeholder_weight: 400,
+                    padding_left: 8.0,
+                    padding_right: 4.0,
+                    full_box_selection_tint: true,
+                },
+                hit: ControlHit::PresetNameInput,
             },
             scale,
         );
-        UiRenderer::stroke_rounded_rect(
-            pixmap,
-            input_rect,
-            6.0,
-            if name_focused { 1.8 } else { 1.0 },
-            if name_focused {
-                pal.colors.accent
-            } else {
-                card_border
-            },
-            scale,
-        );
-        let display_name = if self.preset_name_input.is_empty() && !name_focused {
-            "Preset name (e.g. Midnight Cyan)".to_owned()
-        } else if name_focused && !name_selected {
-            format!("{}|", self.preset_name_input)
-        } else {
-            self.preset_name_input.clone()
-        };
-        let input_fg = if self.preset_name_input.is_empty() && !name_focused {
-            pal.muted_text
-        } else {
-            pal.colors.text_icon
-        };
-        renderer.draw_text(
-            pixmap,
-            &display_name,
-            Rect::new(
-                input_rect.x + 8.0,
-                input_rect.y,
-                input_rect.w - 12.0,
-                input_rect.h,
-            ),
-            11.5,
-            400,
-            input_fg,
-            TextAlign::Left,
-            scale,
-        );
-        self.hits.push((input_rect, ControlHit::PresetNameInput));
 
         let copy_name_r = Rect::new(input_rect.x + input_rect.w + 6.0, row_y, copy_w, 26.0);
         UiRenderer::fill_rounded_rect(pixmap, copy_name_r, 6.0, pal.colors.modifier_bg, scale);
@@ -1634,48 +1564,34 @@ impl SettingsView {
         UiRenderer::fill_rounded_rect(pixmap, preview_box, 6.0, active_color, scale);
         UiRenderer::stroke_rounded_rect(pixmap, preview_box, 6.0, 1.2, card_border, scale);
 
-        let hex_rect = Rect::new(info_x + 66.0, *y + 100.0, (info_w - 102.0).min(126.0), 28.0);
-        let hex_focused = self.focused_field == Some(FocusedField::HexColor);
-        let hex_selected = hex_focused && self.selection_all && !self.hex_input.is_empty();
-        UiRenderer::fill_rounded_rect(
+        let hex_rect = self.draw_text_field(
+            renderer,
             pixmap,
-            hex_rect,
-            6.0,
-            if hex_selected {
-                pal.colors.accent.mix(pal.colors.window_bg, 0.55)
-            } else {
-                pal.colors.window_bg
+            SettingsTextFieldSpec {
+                field: FocusedField::HexColor,
+                rect: Rect::new(info_x + 66.0, *y + 100.0, (info_w - 102.0).min(126.0), 28.0),
+                placeholder: None,
+                style: TextFieldStyle {
+                    bg: pal.colors.window_bg,
+                    border: card_border,
+                    focused_border: pal.colors.accent,
+                    selection_bg: pal.colors.accent.mix(pal.colors.window_bg, 0.55),
+                    text_color: pal.colors.text_icon,
+                    placeholder_color: pal.muted_text,
+                    corner_radius: 6.0,
+                    border_width: 1.0,
+                    focused_border_width: 1.8,
+                    font_size: 12.0,
+                    font_weight: 600,
+                    placeholder_weight: 400,
+                    padding_left: 8.0,
+                    padding_right: 4.0,
+                    full_box_selection_tint: true,
+                },
+                hit: ControlHit::HexInput,
             },
             scale,
         );
-        UiRenderer::stroke_rounded_rect(
-            pixmap,
-            hex_rect,
-            6.0,
-            if hex_focused { 1.8 } else { 1.0 },
-            if hex_focused {
-                pal.colors.accent
-            } else {
-                card_border
-            },
-            scale,
-        );
-        let hex_display = if hex_focused && !hex_selected {
-            format!("{}|", self.hex_input)
-        } else {
-            self.hex_input.clone()
-        };
-        renderer.draw_text(
-            pixmap,
-            &hex_display,
-            Rect::new(hex_rect.x + 8.0, hex_rect.y, hex_rect.w - 12.0, hex_rect.h),
-            12.0,
-            600,
-            pal.colors.text_icon,
-            TextAlign::Left,
-            scale,
-        );
-        self.hits.push((hex_rect, ControlHit::HexInput));
 
         let copy_hex_r = Rect::new(hex_rect.x + hex_rect.w + 6.0, *y + 100.0, 28.0, 28.0);
         UiRenderer::fill_rounded_rect(pixmap, copy_hex_r, 6.0, pal.colors.modifier_bg, scale);
@@ -2582,43 +2498,36 @@ impl SettingsView {
         self.hits.push((done_btn, ControlHit::CloseLangPicker));
 
         // Search filter input
-        let search_r = Rect::new(area.x + 14.0, area.y + 44.0, area.w - 28.0, 30.0);
-        let search_focused = self.focused_field == Some(FocusedField::LanguageSearch);
-        UiRenderer::fill_rounded_rect(pixmap, search_r, 7.0, pal.colors.window_bg, scale);
-        UiRenderer::stroke_rounded_rect(
+        let _ = self.draw_text_field(
+            renderer,
             pixmap,
-            search_r,
-            7.0,
-            if search_focused { 1.8 } else { 1.0 },
-            if search_focused {
-                pal.colors.accent
-            } else {
-                card_border
+            SettingsTextFieldSpec {
+                field: FocusedField::LanguageSearch,
+                rect: Rect::new(area.x + 14.0, area.y + 44.0, area.w - 28.0, 30.0),
+                placeholder: Some(
+                    "Filter languages (e.g. German, French, Spanish, Greek, Hebrew)...",
+                ),
+                style: TextFieldStyle {
+                    bg: pal.colors.window_bg,
+                    border: card_border,
+                    focused_border: pal.colors.accent,
+                    selection_bg: pal.colors.accent.mix(pal.colors.window_bg, 0.55),
+                    text_color: pal.colors.text_icon,
+                    placeholder_color: pal.muted_text,
+                    corner_radius: 7.0,
+                    border_width: 1.0,
+                    focused_border_width: 1.8,
+                    font_size: 11.5,
+                    font_weight: 400,
+                    placeholder_weight: 400,
+                    padding_left: 10.0,
+                    padding_right: 10.0,
+                    full_box_selection_tint: true,
+                },
+                hit: ControlHit::LangSearchInput,
             },
             scale,
         );
-        let search_text = if self.lang_search_input.is_empty() && !search_focused {
-            "Filter languages (e.g. German, French, Spanish, Greek, Hebrew)...".to_owned()
-        } else if search_focused {
-            format!("{}|", self.lang_search_input)
-        } else {
-            self.lang_search_input.clone()
-        };
-        renderer.draw_text(
-            pixmap,
-            &search_text,
-            Rect::new(search_r.x + 10.0, search_r.y, search_r.w - 20.0, search_r.h),
-            11.5,
-            400,
-            if self.lang_search_input.is_empty() && !search_focused {
-                pal.muted_text
-            } else {
-                pal.colors.text_icon
-            },
-            TextAlign::Left,
-            scale,
-        );
-        self.hits.push((search_r, ControlHit::LangSearchInput));
 
         // 2-column paginated grid (6 rows x 2 cols = 12 languages per page)
         let list_y = area.y + 84.0;
@@ -3263,67 +3172,13 @@ fn render_hsv_hue_bar(pixmap: &mut Pixmap, rect: Rect, scale: f32) {
     );
 }
 
-/// Map standard ASCII evdev keycodes for inline text inputs across Settings and Panel Editor.
-pub(crate) fn evdev_to_ascii(code: KeyCode, shift: bool) -> Option<char> {
-    let ch = match code {
-        KeyCode::A => 'a',
-        KeyCode::B => 'b',
-        KeyCode::C => 'c',
-        KeyCode::D => 'd',
-        KeyCode::E => 'e',
-        KeyCode::F => 'f',
-        KeyCode::G => 'g',
-        KeyCode::H => 'h',
-        KeyCode::I => 'i',
-        KeyCode::J => 'j',
-        KeyCode::K => 'k',
-        KeyCode::L => 'l',
-        KeyCode::M => 'm',
-        KeyCode::N => 'n',
-        KeyCode::O => 'o',
-        KeyCode::P => 'p',
-        KeyCode::Q => 'q',
-        KeyCode::R => 'r',
-        KeyCode::S => 's',
-        KeyCode::T => 't',
-        KeyCode::U => 'u',
-        KeyCode::V => 'v',
-        KeyCode::W => 'w',
-        KeyCode::X => 'x',
-        KeyCode::Y => 'y',
-        KeyCode::Z => 'z',
-        KeyCode::KEY_0 => return Some(if shift { ')' } else { '0' }),
-        KeyCode::KEY_1 => return Some(if shift { '!' } else { '1' }),
-        KeyCode::KEY_2 => return Some(if shift { '@' } else { '2' }),
-        KeyCode::KEY_3 => return Some(if shift { '#' } else { '3' }),
-        KeyCode::KEY_4 => return Some(if shift { '$' } else { '4' }),
-        KeyCode::KEY_5 => return Some(if shift { '%' } else { '5' }),
-        KeyCode::KEY_6 => return Some(if shift { '^' } else { '6' }),
-        KeyCode::KEY_7 => return Some(if shift { '&' } else { '7' }),
-        KeyCode::KEY_8 => return Some(if shift { '*' } else { '8' }),
-        KeyCode::KEY_9 => return Some(if shift { '(' } else { '9' }),
-        KeyCode::SPACE => ' ',
-        KeyCode::MINUS => return Some(if shift { '_' } else { '-' }),
-        KeyCode::EQUAL => return Some(if shift { '+' } else { '=' }),
-        KeyCode::COMMA => return Some(if shift { '<' } else { ',' }),
-        KeyCode::DOT => return Some(if shift { '>' } else { '.' }),
-        KeyCode::SLASH => return Some(if shift { '?' } else { '/' }),
-        KeyCode::SEMICOLON => return Some(if shift { ':' } else { ';' }),
-        _ => return None,
-    };
-    Some(if shift && ch.is_ascii_alphabetic() {
-        ch.to_ascii_uppercase()
-    } else {
-        ch
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
 
     use wlboard_core::{AppConfig, PanelStore};
+    use wlboard_platform::ActiveKeymap;
 
     use super::*;
 
@@ -3469,5 +3324,94 @@ xkb_symbols "pc+fr" {
             let _ = view.handle_key_event(ev, &mut state, &preset_store);
         }
         assert_eq!(view.preset_name_input, "yz");
+    }
+
+    #[test]
+    fn settings_text_fields_share_cursor_selection_clipboard_and_escape_revert() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_settings_tf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _cleanup = TempDirGuard(dir.clone());
+        let preset_store = PresetStore::with_dir(dir.join("presets"));
+        let panel_store = PanelStore::with_dir(dir.join("panels"));
+        let mut state = KeyboardState::new(AppConfig::default(), &preset_store, &panel_store);
+        let mut view = SettingsView::new(&state.config.appearance);
+
+        // 1. PresetName: cursor navigation + Shift+Left selection + Cut/Paste + Escape revert.
+        view.preset_name_input = "Midnight".to_owned();
+        view.focus_field(FocusedField::PresetName);
+        for _ in 0..5 {
+            assert_eq!(
+                view.handle_key_input(KeyCode::LEFT, true, false, None, &mut state, &preset_store),
+                SettingsAction::Redraw
+            );
+        }
+        assert_eq!(
+            view.handle_key_input(KeyCode::X, false, true, None, &mut state, &preset_store),
+            SettingsAction::CopyText("night".to_owned())
+        );
+        assert_eq!(view.preset_name_input, "Mid");
+        assert_eq!(
+            view.handle_key_input(
+                KeyCode::V,
+                false,
+                true,
+                Some("day"),
+                &mut state,
+                &preset_store
+            ),
+            SettingsAction::Redraw
+        );
+        assert_eq!(view.preset_name_input, "Midday");
+        // Escape reverts back to original "Midnight" and clears focus.
+        assert_eq!(
+            view.handle_key_input(KeyCode::ESC, false, false, None, &mut state, &preset_store),
+            SettingsAction::Redraw
+        );
+        assert_eq!(view.focused_field, None);
+        assert_eq!(view.preset_name_input, "Midnight");
+
+        // 2. HexColor: paste full hex applies config; incomplete draft reverts on Escape.
+        view.focus_field(FocusedField::HexColor);
+        assert_eq!(
+            view.handle_key_input(
+                KeyCode::V,
+                false,
+                true,
+                Some("#1e88e5"),
+                &mut state,
+                &preset_store
+            ),
+            SettingsAction::ConfigChanged
+        );
+        assert_eq!(view.hex_input, "#1E88E5");
+        assert_eq!(
+            state.config.appearance.colors.get(view.selected_slot),
+            Color::rgb(0x1E, 0x88, 0xE5)
+        );
+        // Deleting two digits and pressing Escape reverts to the last applied color "#1E88E5".
+        view.handle_key_input(
+            KeyCode::BACKSPACE,
+            false,
+            false,
+            None,
+            &mut state,
+            &preset_store,
+        );
+        view.handle_key_input(
+            KeyCode::BACKSPACE,
+            false,
+            false,
+            None,
+            &mut state,
+            &preset_store,
+        );
+        assert_eq!(view.hex_input, "#1E88");
+        view.handle_key_input(KeyCode::ESC, false, false, None, &mut state, &preset_store);
+        assert_eq!(view.hex_input, "#1E88E5");
     }
 }

@@ -13,6 +13,7 @@ pub mod keyboard_view;
 pub mod panel_editor;
 pub mod preview;
 pub mod settings_view;
+pub mod text_field;
 pub mod wayland;
 pub mod x11_backend;
 
@@ -28,6 +29,11 @@ pub use preview::{
 };
 pub use settings_view::{
     SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction, SettingsTab, SettingsView,
+};
+pub use text_field::{
+    CharFilter, CommitResult, KeyInputEvent, KeyText, TextField, TextFieldConfig, TextFieldLabel,
+    TextFieldOutcome, TextFieldRender, TextFieldStyle, render_labeled_text_field,
+    render_text_field,
 };
 pub use wayland::{LaunchOptions, WaylandRunError, run_wayland_app};
 pub use x11_backend::run_x11_app;

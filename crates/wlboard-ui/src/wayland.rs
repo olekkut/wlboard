@@ -78,9 +78,9 @@ use crate::panel_editor::{
     PANEL_EDITOR_DEFAULT_HEIGHT, PANEL_EDITOR_DEFAULT_WIDTH, PanelEditorAction, PanelEditorView,
 };
 use crate::settings_view::{
-    KeyInputEvent, KeyText, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction,
-    SettingsView,
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction, SettingsView,
 };
+use crate::text_field::{KeyInputEvent, KeyText};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;

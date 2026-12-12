@@ -13,7 +13,10 @@ use wlboard_core::{
 };
 
 use crate::canvas::{TextAlign, UiRenderer};
-use crate::settings_view::{KeyInputEvent, KeyText};
+use crate::text_field::{
+    CommitResult, KeyInputEvent, KeyText, TextField, TextFieldConfig, TextFieldLabel,
+    TextFieldOutcome, TextFieldRender, TextFieldStyle, render_labeled_text_field,
+};
 
 pub const PANEL_EDITOR_DEFAULT_WIDTH: u32 = 960;
 pub const PANEL_EDITOR_DEFAULT_HEIGHT: u32 = 590;
@@ -162,85 +165,40 @@ enum EditorHit {
     ColorOverride(Option<Color>),
 }
 
-const MAX_EDITOR_TEXT_LEN: usize = 48;
-
-/// Buffered inline text editing state for a single `EditorField`.
+/// Buffered inline text editing state for a single `EditorField`, backed by the shared [`TextField`].
 ///
 /// Keeps live draft edits separate from persisted `PanelDefinition` fields so typing
 /// (including spaces or temporarily clearing a panel name) never trims or saves mid-edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveTextEdit {
     field: EditorField,
-    original: String,
-    draft: String,
-    selection_all: bool,
+    text: TextField,
 }
 
 impl ActiveTextEdit {
     fn new(field: EditorField, initial: String) -> Self {
+        let config = match field {
+            EditorField::PanelName => TextFieldConfig::panel_name(),
+            EditorField::KeyLabel | EditorField::KeyShiftLabel | EditorField::SnippetText => {
+                TextFieldConfig::panel_key_text()
+            }
+        };
         Self {
             field,
-            original: initial.clone(),
-            draft: initial,
-            selection_all: false,
+            text: TextField::new(initial, config),
         }
     }
+}
 
-    fn select_all(&mut self) {
-        self.selection_all = true;
-    }
-
-    fn backspace(&mut self) {
-        if self.selection_all {
-            self.draft.clear();
-        } else {
-            self.draft.pop();
-        }
-        self.selection_all = false;
-    }
-
-    fn delete_selected(&mut self) -> bool {
-        if self.selection_all {
-            self.draft.clear();
-            self.selection_all = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn cut(&mut self) -> String {
-        let cut = std::mem::take(&mut self.draft);
-        self.selection_all = false;
-        cut
-    }
-
-    fn push_char(&mut self, ch: char) {
-        if self.selection_all {
-            self.draft.clear();
-        }
-        if self.draft.chars().count() < MAX_EDITOR_TEXT_LEN {
-            self.draft.push(ch);
-        }
-        self.selection_all = false;
-    }
-
-    fn paste(&mut self, text: &str) {
-        if self.selection_all {
-            self.draft.clear();
-        }
-        let mut count = self.draft.chars().count();
-        for ch in text.chars() {
-            if count >= MAX_EDITOR_TEXT_LEN {
-                break;
-            }
-            if !ch.is_control() {
-                self.draft.push(ch);
-                count += 1;
-            }
-        }
-        self.selection_all = false;
-    }
+struct EditorTextFieldSpec<'a> {
+    field: EditorField,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &'a str,
+    fallback: &'a str,
+    placeholder: Option<&'a str>,
+    hit: EditorHit,
 }
 
 /// State & renderer for the built-in 3-pane visual **Panel Editor** window.
@@ -291,7 +249,7 @@ impl PanelEditorView {
         match &self.active_edit {
             Some(edit) => {
                 self.focused_field = Some(edit.field);
-                self.selection_all = edit.selection_all;
+                self.selection_all = edit.text.is_all_selected();
             }
             None => {
                 self.focused_field = None;
@@ -312,7 +270,7 @@ impl PanelEditorView {
         if let Some(ref edit) = self.active_edit
             && edit.field == field
         {
-            return Some(edit.draft.as_str());
+            return Some(edit.text.text());
         }
         self.stored_field_text(field)
     }
@@ -326,10 +284,16 @@ impl PanelEditorView {
         if needs_init {
             let initial = self.stored_field_text(field)?.to_owned();
             let mut edit = ActiveTextEdit::new(field, initial);
-            edit.selection_all = self.selection_all;
+            if self.selection_all {
+                edit.text.select_all();
+            }
             self.active_edit = Some(edit);
         } else if let Some(ref mut edit) = self.active_edit {
-            edit.selection_all = self.selection_all;
+            if self.selection_all && !edit.text.is_all_selected() {
+                edit.text.select_all();
+            } else if !self.selection_all && edit.text.is_all_selected() {
+                edit.text.clear_selection();
+            }
         }
         self.active_edit.as_mut()
     }
@@ -344,7 +308,7 @@ impl PanelEditorView {
         if let Some(ref mut edit) = self.active_edit
             && edit.field == field
         {
-            edit.selection_all = false;
+            edit.text.clear_selection();
             self.sync_edit_focus_fields();
             return PanelEditorAction::Redraw;
         }
@@ -367,7 +331,7 @@ impl PanelEditorView {
         state: &mut KeyboardState,
         panel_store: &PanelStore,
     ) -> PanelEditorAction {
-        let Some(edit) = self.active_edit.take() else {
+        let Some(mut edit) = self.active_edit.take() else {
             let had_focus = self.focused_field.take().is_some();
             self.selection_all = false;
             return if had_focus {
@@ -378,37 +342,30 @@ impl PanelEditorView {
         };
         self.sync_edit_focus_fields();
 
-        let committed = match edit.field {
-            EditorField::PanelName => {
-                let trimmed = edit.draft.trim().to_owned();
-                if trimmed.is_empty() {
-                    if let Some(slot) = self.stored_field_mut(EditorField::PanelName) {
-                        *slot = edit.original;
-                    }
-                    self.status_message = Some("Panel name cannot be empty — reverted".to_owned());
-                    return PanelEditorAction::Redraw;
+        match edit.text.commit() {
+            CommitResult::RevertedEmpty { original } => {
+                if let Some(slot) = self.stored_field_mut(edit.field) {
+                    *slot = original;
                 }
-                trimmed
+                self.status_message = Some("Panel name cannot be empty — reverted".to_owned());
+                PanelEditorAction::Redraw
             }
-            EditorField::KeyLabel | EditorField::KeyShiftLabel | EditorField::SnippetText => {
-                edit.draft
+            CommitResult::Committed { value, changed } => {
+                if let Some(slot) = self.stored_field_mut(edit.field) {
+                    *slot = value;
+                }
+                if changed {
+                    self.save_current(state, panel_store)
+                } else {
+                    PanelEditorAction::Redraw
+                }
             }
-        };
-
-        if let Some(slot) = self.stored_field_mut(edit.field) {
-            *slot = committed.clone();
-        }
-
-        if committed != edit.original {
-            self.save_current(state, panel_store)
-        } else {
-            PanelEditorAction::Redraw
         }
     }
 
     /// Discard the active inline text draft, restore the original value, and clear text focus.
     pub fn cancel_text_edit(&mut self) -> PanelEditorAction {
-        let Some(edit) = self.active_edit.take() else {
+        let Some(mut edit) = self.active_edit.take() else {
             let had_focus = self.focused_field.take().is_some();
             self.selection_all = false;
             return if had_focus {
@@ -417,8 +374,9 @@ impl PanelEditorView {
                 PanelEditorAction::None
             };
         };
+        let original = edit.text.revert();
         if let Some(slot) = self.stored_field_mut(edit.field) {
-            *slot = edit.original;
+            *slot = original;
         }
         self.sync_edit_focus_fields();
         PanelEditorAction::Redraw
@@ -930,14 +888,9 @@ impl PanelEditorView {
         state: &mut KeyboardState,
         panel_store: &PanelStore,
     ) -> PanelEditorAction {
-        let code = event.code;
-        let shift = event.shift;
-        let ctrl = event.ctrl;
-        let clipboard_text = event.clipboard_text;
-
         if self.focused_field.is_none() && self.active_edit.is_none() {
             // Allow Delete key on physical keyboard to delete selected key on canvas!
-            if code == KeyCode::DELETE
+            if event.code == KeyCode::DELETE
                 && let Some(idx) = self.selected_key_idx
                 && idx < self.editing_panel.keys.len()
             {
@@ -952,89 +905,36 @@ impl PanelEditorView {
             return PanelEditorAction::None;
         }
 
-        if !ctrl {
-            if code == KeyCode::ENTER {
-                let _ = self.ensure_active_edit();
-                return self.commit_text_edit(state, panel_store);
-            }
-            if code == KeyCode::ESC {
-                let _ = self.ensure_active_edit();
-                return self.cancel_text_edit();
-            }
-        }
-
-        if ctrl {
-            match event.text.resolve_ctrl_shortcut(code) {
-                Some('a') => {
-                    if let Some(edit) = self.ensure_active_edit() {
-                        edit.select_all();
-                        self.sync_edit_focus_fields();
-                        return PanelEditorAction::Redraw;
-                    }
-                    return PanelEditorAction::None;
-                }
-                Some('c') => {
-                    let current = self.ensure_active_edit().map(|edit| edit.draft.clone());
-                    if let Some(txt) = current
-                        && !txt.is_empty()
-                    {
-                        self.status_message = Some(format!("Copied \"{txt}\" to clipboard"));
-                        return PanelEditorAction::CopyText(txt);
-                    }
-                    return PanelEditorAction::None;
-                }
-                Some('x') => {
-                    let Some(copied) = self.ensure_active_edit().map(ActiveTextEdit::cut) else {
-                        return PanelEditorAction::None;
-                    };
-                    self.sync_edit_focus_fields();
-                    if !copied.is_empty() {
-                        self.status_message = Some(format!("Cut \"{copied}\" to clipboard"));
-                        return PanelEditorAction::CopyText(copied);
-                    }
-                    return PanelEditorAction::Redraw;
-                }
-                Some('v') => {
-                    if let Some(clip) = clipboard_text
-                        && let Some(edit) = self.ensure_active_edit()
-                    {
-                        edit.paste(clip);
-                        self.sync_edit_focus_fields();
-                        return PanelEditorAction::Redraw;
-                    }
-                    return PanelEditorAction::None;
-                }
-                _ => return PanelEditorAction::None,
-            }
-        }
-
-        if code == KeyCode::BACKSPACE {
-            let Some(edit) = self.ensure_active_edit() else {
-                return PanelEditorAction::None;
-            };
-            edit.backspace();
-            self.sync_edit_focus_fields();
-            return PanelEditorAction::Redraw;
-        }
-        if code == KeyCode::DELETE {
-            let Some(edit) = self.ensure_active_edit() else {
-                return PanelEditorAction::None;
-            };
-            if edit.delete_selected() {
-                self.sync_edit_focus_fields();
-                return PanelEditorAction::Redraw;
-            }
+        let Some(edit) = self.ensure_active_edit() else {
             return PanelEditorAction::None;
+        };
+        let outcome = edit.text.handle_key_event(event);
+        self.sync_edit_focus_fields();
+
+        match outcome {
+            TextFieldOutcome::Ignored => PanelEditorAction::None,
+            TextFieldOutcome::TextChanged | TextFieldOutcome::CursorOrSelectionChanged => {
+                PanelEditorAction::Redraw
+            }
+            TextFieldOutcome::Copy(txt) => {
+                if !txt.is_empty() {
+                    self.status_message = Some(format!("Copied \"{txt}\" to clipboard"));
+                    PanelEditorAction::CopyText(txt)
+                } else {
+                    PanelEditorAction::None
+                }
+            }
+            TextFieldOutcome::Cut(txt) => {
+                if !txt.is_empty() {
+                    self.status_message = Some(format!("Cut \"{txt}\" to clipboard"));
+                    PanelEditorAction::CopyText(txt)
+                } else {
+                    PanelEditorAction::Redraw
+                }
+            }
+            TextFieldOutcome::Commit => self.commit_text_edit(state, panel_store),
+            TextFieldOutcome::Cancel => self.cancel_text_edit(),
         }
-        if let Some(ch) = event.text.resolve_char(code, shift) {
-            let Some(edit) = self.ensure_active_edit() else {
-                return PanelEditorAction::None;
-            };
-            edit.push_char(ch);
-            self.sync_edit_focus_fields();
-            return PanelEditorAction::Redraw;
-        }
-        PanelEditorAction::None
     }
 
     fn stored_field_text(&self, field: EditorField) -> Option<&str> {
@@ -1386,56 +1286,24 @@ impl PanelEditorView {
             border,
             scale,
         );
-        renderer.draw_text(
+        let pname_fallback = self.editing_panel.name.clone();
+        self.draw_text_field(
+            renderer,
             pixmap,
-            "Panel Name",
-            Rect::new(left_rect.x + 10.0, cfg_y + 8.0, left_rect.w - 20.0, 16.0),
-            10.5,
-            600,
-            pal.muted_text,
-            TextAlign::Left,
+            &pal,
+            border,
+            EditorTextFieldSpec {
+                field: EditorField::PanelName,
+                x: left_rect.x + 10.0,
+                y: cfg_y + 8.0,
+                w: left_rect.w - 20.0,
+                label: "Panel Name",
+                fallback: &pname_fallback,
+                placeholder: None,
+                hit: EditorHit::PanelNameInput,
+            },
             scale,
         );
-        let pname_r = Rect::new(left_rect.x + 10.0, cfg_y + 26.0, left_rect.w - 20.0, 24.0);
-        let pname_val = self
-            .field_text(EditorField::PanelName)
-            .unwrap_or(&self.editing_panel.name)
-            .to_owned();
-        let pname_foc = self.focused_field == Some(EditorField::PanelName);
-        UiRenderer::fill_rounded_rect(pixmap, pname_r, 5.0, pal.colors.window_bg, scale);
-        if pname_foc && self.selection_all && !pname_val.is_empty() {
-            UiRenderer::fill_rounded_rect(
-                pixmap,
-                pname_r.inset(3.0),
-                3.0,
-                pal.colors.accent.with_alpha(0.32),
-                scale,
-            );
-        }
-        UiRenderer::stroke_rounded_rect(
-            pixmap,
-            pname_r,
-            5.0,
-            if pname_foc { 1.6 } else { 1.0 },
-            if pname_foc { pal.colors.accent } else { border },
-            scale,
-        );
-        let pname_txt = if pname_foc && !self.selection_all {
-            format!("{pname_val}|")
-        } else {
-            pname_val
-        };
-        renderer.draw_text(
-            pixmap,
-            &pname_txt,
-            Rect::new(pname_r.x + 6.0, pname_r.y, pname_r.w - 10.0, pname_r.h),
-            11.0,
-            500,
-            pal.colors.text_icon,
-            TextAlign::Left,
-            scale,
-        );
-        self.hits.push((pname_r, EditorHit::PanelNameInput));
 
         // Cols & Rows steppers
         self.draw_stepper(
@@ -1730,44 +1598,40 @@ impl PanelEditorView {
         } else {
             None
         };
-        let key_label_val = self
-            .field_text(EditorField::KeyLabel)
-            .unwrap_or(&k.label)
-            .to_owned();
         self.draw_text_field(
             renderer,
             pixmap,
             &pal,
             border,
-            ix,
-            iy,
-            iw,
-            "Label",
-            &key_label_val,
-            label_placeholder,
-            self.focused_field == Some(EditorField::KeyLabel),
-            EditorHit::KeyLabelInput,
+            EditorTextFieldSpec {
+                field: EditorField::KeyLabel,
+                x: ix,
+                y: iy,
+                w: iw,
+                label: "Label",
+                fallback: &k.label,
+                placeholder: label_placeholder,
+                hit: EditorHit::KeyLabelInput,
+            },
             scale,
         );
         iy += 46.0;
 
-        let key_shift_val = self
-            .field_text(EditorField::KeyShiftLabel)
-            .unwrap_or(&k.shift_label)
-            .to_owned();
         self.draw_text_field(
             renderer,
             pixmap,
             &pal,
             border,
-            ix,
-            iy,
-            iw,
-            "Sub / Shift Label",
-            &key_shift_val,
-            None,
-            self.focused_field == Some(EditorField::KeyShiftLabel),
-            EditorHit::KeyShiftInput,
+            EditorTextFieldSpec {
+                field: EditorField::KeyShiftLabel,
+                x: ix,
+                y: iy,
+                w: iw,
+                label: "Sub / Shift Label",
+                fallback: &k.shift_label,
+                placeholder: None,
+                hit: EditorHit::KeyShiftInput,
+            },
             scale,
         );
         iy += 48.0;
@@ -1900,23 +1764,21 @@ impl PanelEditorView {
                 iy += 32.0;
             }
             GridKeyAction::TextSnippet { text } => {
-                let snippet_val = self
-                    .field_text(EditorField::SnippetText)
-                    .unwrap_or(text)
-                    .to_owned();
                 self.draw_text_field(
                     renderer,
                     pixmap,
                     &pal,
                     border,
-                    ix,
-                    iy,
-                    iw,
-                    "Text to Type",
-                    &snippet_val,
-                    None,
-                    self.focused_field == Some(EditorField::SnippetText),
-                    EditorHit::SnippetInput,
+                    EditorTextFieldSpec {
+                        field: EditorField::SnippetText,
+                        x: ix,
+                        y: iy,
+                        w: iw,
+                        label: "Text to Type",
+                        fallback: text,
+                        placeholder: None,
+                        hit: EditorHit::SnippetInput,
+                    },
                     scale,
                 );
                 iy += 48.0;
@@ -2203,78 +2065,60 @@ impl PanelEditorView {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_text_field(
         &mut self,
         renderer: &mut UiRenderer,
         pixmap: &mut Pixmap,
         pal: &wlboard_core::ResolvedPalette,
         border: Color,
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        value: &str,
-        placeholder: Option<&str>,
-        focused: bool,
-        hit: EditorHit,
+        spec: EditorTextFieldSpec<'_>,
         scale: f32,
     ) {
-        renderer.draw_text(
-            pixmap,
-            label,
-            Rect::new(x, y, w, 16.0),
-            10.5,
-            600,
-            pal.muted_text,
-            TextAlign::Left,
-            scale,
-        );
-        let r = Rect::new(x, y + 18.0, w, 24.0);
-        UiRenderer::fill_rounded_rect(pixmap, r, 5.0, pal.colors.window_bg, scale);
-        if focused && self.selection_all && !value.is_empty() {
-            UiRenderer::fill_rounded_rect(
-                pixmap,
-                r.inset(3.0),
-                3.0,
-                pal.colors.accent.with_alpha(0.32),
-                scale,
-            );
-        }
-        UiRenderer::stroke_rounded_rect(
-            pixmap,
-            r,
-            5.0,
-            if focused { 1.8 } else { 1.0 },
-            if focused { pal.colors.accent } else { border },
-            scale,
-        );
-        let (disp, fg) = if focused && !self.selection_all {
-            (format!("{value}|"), pal.colors.text_icon)
-        } else if value.is_empty() {
-            if let Some(ph) = placeholder {
-                (ph.to_owned(), pal.muted_text)
-            } else {
-                (String::new(), pal.colors.text_icon)
-            }
-        } else {
-            (value.to_owned(), pal.colors.text_icon)
+        let active = self
+            .active_edit
+            .as_ref()
+            .filter(|edit| edit.field == spec.field)
+            .map(|edit| &edit.text);
+        let style = TextFieldStyle {
+            bg: pal.colors.window_bg,
+            border,
+            focused_border: pal.colors.accent,
+            selection_bg: pal.colors.accent.with_alpha(0.32),
+            text_color: pal.colors.text_icon,
+            placeholder_color: pal.muted_text,
+            corner_radius: 5.0,
+            border_width: 1.0,
+            focused_border_width: 1.8,
+            font_size: 11.0,
+            font_weight: 500,
+            placeholder_weight: 400,
+            padding_left: 7.0,
+            padding_right: 5.0,
+            full_box_selection_tint: false,
         };
-        renderer.draw_text(
+        let render = TextFieldRender::from_active_or_fallback(
+            Rect::new(spec.x, spec.y + 18.0, spec.w, 24.0),
+            spec.fallback,
+            active,
+            self.focused_field == Some(spec.field),
+            self.selection_all,
+            spec.placeholder,
+            style,
+        );
+        let hit_rect = render_labeled_text_field(
+            renderer,
             pixmap,
-            &disp,
-            Rect::new(r.x + 7.0, r.y, r.w - 12.0, r.h),
-            11.0,
-            if value.is_empty() && !focused {
-                400
-            } else {
-                500
+            TextFieldLabel {
+                text: spec.label,
+                rect: Rect::new(spec.x, spec.y, spec.w, 16.0),
+                color: pal.muted_text,
+                font_size: 10.5,
+                font_weight: 600,
             },
-            fg,
-            TextAlign::Left,
+            &render,
             scale,
         );
-        self.hits.push((r, hit));
+        self.hits.push((hit_rect, spec.hit));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2651,5 +2495,57 @@ xkb_symbols "pc+de" {
             PanelEditorAction::PanelsChanged
         );
         assert_eq!(editor.editing_panel.name, "Zyü@");
+    }
+
+    #[test]
+    fn panel_editor_text_fields_support_cursor_selection_clipboard_and_unicode() {
+        let (_tmp, mut state, panel_store, mut editor) = make_editor_fixture("cursor_sel");
+        editor.editing_panel.name = "Büro Panel".to_owned();
+
+        editor.begin_text_edit(EditorField::PanelName, &mut state, &panel_store);
+        // Shift+Left x 5 selects "Panel", Ctrl+X cuts it, Ctrl+V pastes "€1", Home+Right+Right inserts.
+        for _ in 0..5 {
+            assert_eq!(
+                editor.handle_key_input(KeyCode::LEFT, true, false, None, &mut state, &panel_store),
+                PanelEditorAction::Redraw
+            );
+        }
+        assert_eq!(
+            editor.handle_key_input(KeyCode::X, false, true, None, &mut state, &panel_store),
+            PanelEditorAction::CopyText("Panel".to_owned())
+        );
+        assert_eq!(editor.field_text(EditorField::PanelName), Some("Büro "));
+
+        assert_eq!(
+            editor.handle_key_input(
+                KeyCode::V,
+                false,
+                true,
+                Some("€1"),
+                &mut state,
+                &panel_store
+            ),
+            PanelEditorAction::Redraw
+        );
+        assert_eq!(editor.field_text(EditorField::PanelName), Some("Büro €1"));
+
+        // Move to start, step right over 'B' and 'ü' (2-byte UTF-8), delete 'r' forward.
+        editor.handle_key_input(KeyCode::HOME, false, false, None, &mut state, &panel_store);
+        editor.handle_key_input(KeyCode::RIGHT, false, false, None, &mut state, &panel_store);
+        editor.handle_key_input(KeyCode::RIGHT, false, false, None, &mut state, &panel_store);
+        editor.handle_key_input(
+            KeyCode::DELETE,
+            false,
+            false,
+            None,
+            &mut state,
+            &panel_store,
+        );
+        assert_eq!(editor.field_text(EditorField::PanelName), Some("Büo €1"));
+        assert_eq!(
+            editor.commit_text_edit(&mut state, &panel_store),
+            PanelEditorAction::PanelsChanged
+        );
+        assert_eq!(editor.editing_panel.name, "Büo €1");
     }
 }
