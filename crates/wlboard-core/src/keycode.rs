@@ -6,354 +6,178 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct KeyCode(pub u16);
 
-impl KeyCode {
-    pub const ESC: Self = Self(1);
-    pub const KEY_1: Self = Self(2);
-    pub const KEY_2: Self = Self(3);
-    pub const KEY_3: Self = Self(4);
-    pub const KEY_4: Self = Self(5);
-    pub const KEY_5: Self = Self(6);
-    pub const KEY_6: Self = Self(7);
-    pub const KEY_7: Self = Self(8);
-    pub const KEY_8: Self = Self(9);
-    pub const KEY_9: Self = Self(10);
-    pub const KEY_0: Self = Self(11);
-    pub const MINUS: Self = Self(12);
-    pub const EQUAL: Self = Self(13);
-    pub const BACKSPACE: Self = Self(14);
-    pub const TAB: Self = Self(15);
-    pub const Q: Self = Self(16);
-    pub const W: Self = Self(17);
-    pub const E: Self = Self(18);
-    pub const R: Self = Self(19);
-    pub const T: Self = Self(20);
-    pub const Y: Self = Self(21);
-    pub const U: Self = Self(22);
-    pub const I: Self = Self(23);
-    pub const O: Self = Self(24);
-    pub const P: Self = Self(25);
-    pub const LEFTBRACE: Self = Self(26);
-    pub const RIGHTBRACE: Self = Self(27);
-    pub const ENTER: Self = Self(28);
-    pub const LEFTCTRL: Self = Self(29);
-    pub const A: Self = Self(30);
-    pub const S: Self = Self(31);
-    pub const D: Self = Self(32);
-    pub const F: Self = Self(33);
-    pub const G: Self = Self(34);
-    pub const H: Self = Self(35);
-    pub const J: Self = Self(36);
-    pub const K: Self = Self(37);
-    pub const L: Self = Self(38);
-    pub const SEMICOLON: Self = Self(39);
-    pub const APOSTROPHE: Self = Self(40);
-    pub const GRAVE: Self = Self(41);
-    pub const LEFTSHIFT: Self = Self(42);
-    pub const BACKSLASH: Self = Self(43);
-    pub const Z: Self = Self(44);
-    pub const X: Self = Self(45);
-    pub const C: Self = Self(46);
-    pub const V: Self = Self(47);
-    pub const B: Self = Self(48);
-    pub const N: Self = Self(49);
-    pub const M: Self = Self(50);
-    pub const COMMA: Self = Self(51);
-    pub const DOT: Self = Self(52);
-    pub const SLASH: Self = Self(53);
-    pub const RIGHTSHIFT: Self = Self(54);
-    pub const KPASTERISK: Self = Self(55);
-    pub const LEFTALT: Self = Self(56);
-    pub const SPACE: Self = Self(57);
-    pub const CAPSLOCK: Self = Self(58);
-    pub const F1: Self = Self(59);
-    pub const F2: Self = Self(60);
-    pub const F3: Self = Self(61);
-    pub const F4: Self = Self(62);
-    pub const F5: Self = Self(63);
-    pub const F6: Self = Self(64);
-    pub const F7: Self = Self(65);
-    pub const F8: Self = Self(66);
-    pub const F9: Self = Self(67);
-    pub const F10: Self = Self(68);
-    pub const NUMLOCK: Self = Self(69);
-    pub const KP7: Self = Self(71);
-    pub const KP8: Self = Self(72);
-    pub const KP9: Self = Self(73);
-    pub const KPMINUS: Self = Self(74);
-    pub const KP4: Self = Self(75);
-    pub const KP5: Self = Self(76);
-    pub const KP6: Self = Self(77);
-    pub const KPPLUS: Self = Self(78);
-    pub const KP1: Self = Self(79);
-    pub const KP2: Self = Self(80);
-    pub const KP3: Self = Self(81);
-    pub const KP0: Self = Self(82);
-    pub const KPDOT: Self = Self(83);
-    pub const F11: Self = Self(87);
-    pub const F12: Self = Self(88);
-    pub const KPENTER: Self = Self(96);
-    pub const RIGHTCTRL: Self = Self(97);
-    pub const KPSLASH: Self = Self(98);
-    pub const SYSRQ: Self = Self(99);
-    pub const RIGHTALT: Self = Self(100);
-    pub const HOME: Self = Self(102);
-    pub const UP: Self = Self(103);
-    pub const PAGEUP: Self = Self(104);
-    pub const LEFT: Self = Self(105);
-    pub const RIGHT: Self = Self(106);
-    pub const END: Self = Self(107);
-    pub const DOWN: Self = Self(108);
-    pub const PAGEDOWN: Self = Self(109);
-    pub const INSERT: Self = Self(110);
-    pub const DELETE: Self = Self(111);
-    pub const MUTE: Self = Self(113);
-    pub const VOLUMEDOWN: Self = Self(114);
-    pub const VOLUMEUP: Self = Self(115);
-    pub const LEFTMETA: Self = Self(125);
-    pub const NEXTSONG: Self = Self(163);
-    pub const PLAYPAUSE: Self = Self(164);
-    pub const PREVIOUSSONG: Self = Self(165);
-    pub const BRIGHTNESSDOWN: Self = Self(224);
-    pub const BRIGHTNESSUP: Self = Self(225);
+macro_rules! define_keycodes {
+    ($( $const_name:ident => ($code:expr, $evdev_name:literal, $short_name:literal) ),* $(,)?) => {
+        impl KeyCode {
+            $(
+                pub const $const_name: Self = Self($code);
+            )*
 
-    /// Raw Linux evdev scan code.
-    #[must_use]
-    pub const fn raw(self) -> u16 {
-        self.0
-    }
+            /// Raw Linux evdev scan code.
+            #[must_use]
+            pub const fn raw(self) -> u16 {
+                self.0
+            }
 
-    /// Resolve a standard `KEY_*` name from a JSON layout file.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "KEY_ESC" => Self::ESC,
-            "KEY_1" => Self::KEY_1,
-            "KEY_2" => Self::KEY_2,
-            "KEY_3" => Self::KEY_3,
-            "KEY_4" => Self::KEY_4,
-            "KEY_5" => Self::KEY_5,
-            "KEY_6" => Self::KEY_6,
-            "KEY_7" => Self::KEY_7,
-            "KEY_8" => Self::KEY_8,
-            "KEY_9" => Self::KEY_9,
-            "KEY_0" => Self::KEY_0,
-            "KEY_MINUS" => Self::MINUS,
-            "KEY_EQUAL" => Self::EQUAL,
-            "KEY_BACKSPACE" => Self::BACKSPACE,
-            "KEY_TAB" => Self::TAB,
-            "KEY_Q" => Self::Q,
-            "KEY_W" => Self::W,
-            "KEY_E" => Self::E,
-            "KEY_R" => Self::R,
-            "KEY_T" => Self::T,
-            "KEY_Y" => Self::Y,
-            "KEY_U" => Self::U,
-            "KEY_I" => Self::I,
-            "KEY_O" => Self::O,
-            "KEY_P" => Self::P,
-            "KEY_LEFTBRACE" => Self::LEFTBRACE,
-            "KEY_RIGHTBRACE" => Self::RIGHTBRACE,
-            "KEY_ENTER" => Self::ENTER,
-            "KEY_LEFTCTRL" => Self::LEFTCTRL,
-            "KEY_A" => Self::A,
-            "KEY_S" => Self::S,
-            "KEY_D" => Self::D,
-            "KEY_F" => Self::F,
-            "KEY_G" => Self::G,
-            "KEY_H" => Self::H,
-            "KEY_J" => Self::J,
-            "KEY_K" => Self::K,
-            "KEY_L" => Self::L,
-            "KEY_SEMICOLON" => Self::SEMICOLON,
-            "KEY_APOSTROPHE" => Self::APOSTROPHE,
-            "KEY_GRAVE" => Self::GRAVE,
-            "KEY_LEFTSHIFT" => Self::LEFTSHIFT,
-            "KEY_BACKSLASH" => Self::BACKSLASH,
-            "KEY_Z" => Self::Z,
-            "KEY_X" => Self::X,
-            "KEY_C" => Self::C,
-            "KEY_V" => Self::V,
-            "KEY_B" => Self::B,
-            "KEY_N" => Self::N,
-            "KEY_M" => Self::M,
-            "KEY_COMMA" => Self::COMMA,
-            "KEY_DOT" => Self::DOT,
-            "KEY_SLASH" => Self::SLASH,
-            "KEY_RIGHTSHIFT" => Self::RIGHTSHIFT,
-            "KEY_KPASTERISK" => Self::KPASTERISK,
-            "KEY_LEFTALT" => Self::LEFTALT,
-            "KEY_SPACE" => Self::SPACE,
-            "KEY_CAPSLOCK" => Self::CAPSLOCK,
-            "KEY_F1" => Self::F1,
-            "KEY_F2" => Self::F2,
-            "KEY_F3" => Self::F3,
-            "KEY_F4" => Self::F4,
-            "KEY_F5" => Self::F5,
-            "KEY_F6" => Self::F6,
-            "KEY_F7" => Self::F7,
-            "KEY_F8" => Self::F8,
-            "KEY_F9" => Self::F9,
-            "KEY_F10" => Self::F10,
-            "KEY_NUMLOCK" => Self::NUMLOCK,
-            "KEY_KP7" => Self::KP7,
-            "KEY_KP8" => Self::KP8,
-            "KEY_KP9" => Self::KP9,
-            "KEY_KPMINUS" => Self::KPMINUS,
-            "KEY_KP4" => Self::KP4,
-            "KEY_KP5" => Self::KP5,
-            "KEY_KP6" => Self::KP6,
-            "KEY_KPPLUS" => Self::KPPLUS,
-            "KEY_KP1" => Self::KP1,
-            "KEY_KP2" => Self::KP2,
-            "KEY_KP3" => Self::KP3,
-            "KEY_KP0" => Self::KP0,
-            "KEY_KPDOT" => Self::KPDOT,
-            "KEY_F11" => Self::F11,
-            "KEY_F12" => Self::F12,
-            "KEY_KPENTER" => Self::KPENTER,
-            "KEY_RIGHTCTRL" => Self::RIGHTCTRL,
-            "KEY_KPSLASH" => Self::KPSLASH,
-            "KEY_SYSRQ" => Self::SYSRQ,
-            "KEY_RIGHTALT" => Self::RIGHTALT,
-            "KEY_HOME" => Self::HOME,
-            "KEY_UP" => Self::UP,
-            "KEY_PAGEUP" => Self::PAGEUP,
-            "KEY_LEFT" => Self::LEFT,
-            "KEY_RIGHT" => Self::RIGHT,
-            "KEY_END" => Self::END,
-            "KEY_DOWN" => Self::DOWN,
-            "KEY_PAGEDOWN" => Self::PAGEDOWN,
-            "KEY_INSERT" => Self::INSERT,
-            "KEY_DELETE" => Self::DELETE,
-            "KEY_MUTE" => Self::MUTE,
-            "KEY_VOLUMEDOWN" => Self::VOLUMEDOWN,
-            "KEY_VOLUMEUP" => Self::VOLUMEUP,
-            "KEY_LEFTMETA" => Self::LEFTMETA,
-            "KEY_NEXTSONG" => Self::NEXTSONG,
-            "KEY_PLAYPAUSE" => Self::PLAYPAUSE,
-            "KEY_PREVIOUSSONG" => Self::PREVIOUSSONG,
-            "KEY_BRIGHTNESSDOWN" => Self::BRIGHTNESSDOWN,
-            "KEY_BRIGHTNESSUP" => Self::BRIGHTNESSUP,
-            _ => return None,
-        })
-    }
+            /// Resolve a supported `KeyCode` from a raw Linux evdev scan code.
+            #[must_use]
+            pub const fn from_u16(code: u16) -> Option<Self> {
+                match code {
+                    $( $code => Some(Self::$const_name), )*
+                    _ => None,
+                }
+            }
 
-    /// Human-readable short key name shown in the Panel Editor Inspector.
-    #[must_use]
-    pub const fn short_name(self) -> &'static str {
-        match self {
-            Self::ESC => "ESC",
-            Self::KEY_1 => "1",
-            Self::KEY_2 => "2",
-            Self::KEY_3 => "3",
-            Self::KEY_4 => "4",
-            Self::KEY_5 => "5",
-            Self::KEY_6 => "6",
-            Self::KEY_7 => "7",
-            Self::KEY_8 => "8",
-            Self::KEY_9 => "9",
-            Self::KEY_0 => "0",
-            Self::MINUS => "-",
-            Self::EQUAL => "=",
-            Self::BACKSPACE => "Backspace",
-            Self::TAB => "Tab",
-            Self::Q => "Q",
-            Self::W => "W",
-            Self::E => "E",
-            Self::R => "R",
-            Self::T => "T",
-            Self::Y => "Y",
-            Self::U => "U",
-            Self::I => "I",
-            Self::O => "O",
-            Self::P => "P",
-            Self::LEFTBRACE => "[",
-            Self::RIGHTBRACE => "]",
-            Self::ENTER => "Enter",
-            Self::LEFTCTRL => "Ctrl",
-            Self::A => "A",
-            Self::S => "S",
-            Self::D => "D",
-            Self::F => "F",
-            Self::G => "G",
-            Self::H => "H",
-            Self::J => "J",
-            Self::K => "K",
-            Self::L => "L",
-            Self::SEMICOLON => ";",
-            Self::APOSTROPHE => "'",
-            Self::GRAVE => "`",
-            Self::LEFTSHIFT => "LShift",
-            Self::BACKSLASH => "\\",
-            Self::Z => "Z",
-            Self::X => "X",
-            Self::C => "C",
-            Self::V => "V",
-            Self::B => "B",
-            Self::N => "N",
-            Self::M => "M",
-            Self::COMMA => ",",
-            Self::DOT => ".",
-            Self::SLASH => "/",
-            Self::RIGHTSHIFT => "RShift",
-            Self::KPASTERISK => "KP*",
-            Self::LEFTALT => "Alt",
-            Self::SPACE => "Space",
-            Self::CAPSLOCK => "CapsLock",
-            Self::F1 => "F1",
-            Self::F2 => "F2",
-            Self::F3 => "F3",
-            Self::F4 => "F4",
-            Self::F5 => "F5",
-            Self::F6 => "F6",
-            Self::F7 => "F7",
-            Self::F8 => "F8",
-            Self::F9 => "F9",
-            Self::F10 => "F10",
-            Self::NUMLOCK => "NumLock",
-            Self::KP7 => "KP7",
-            Self::KP8 => "KP8",
-            Self::KP9 => "KP9",
-            Self::KPMINUS => "KP-",
-            Self::KP4 => "KP4",
-            Self::KP5 => "KP5",
-            Self::KP6 => "KP6",
-            Self::KPPLUS => "KP+",
-            Self::KP1 => "KP1",
-            Self::KP2 => "KP2",
-            Self::KP3 => "KP3",
-            Self::KP0 => "KP0",
-            Self::KPDOT => "KP.",
-            Self::F11 => "F11",
-            Self::F12 => "F12",
-            Self::KPENTER => "KPEnter",
-            Self::RIGHTCTRL => "RCtrl",
-            Self::KPSLASH => "KP/",
-            Self::SYSRQ => "Screenshot",
-            Self::RIGHTALT => "AltGr",
-            Self::HOME => "Home",
-            Self::UP => "Up",
-            Self::PAGEUP => "PgUp",
-            Self::LEFT => "Left",
-            Self::RIGHT => "Right",
-            Self::END => "End",
-            Self::DOWN => "Down",
-            Self::PAGEDOWN => "PgDn",
-            Self::INSERT => "Insert",
-            Self::DELETE => "Delete",
-            Self::MUTE => "Mute",
-            Self::VOLUMEDOWN => "Vol-",
-            Self::VOLUMEUP => "Vol+",
-            Self::LEFTMETA => "Super",
-            Self::NEXTSONG => "MediaNext",
-            Self::PLAYPAUSE => "PlayPause",
-            Self::PREVIOUSSONG => "MediaPrev",
-            Self::BRIGHTNESSDOWN => "Bri-",
-            Self::BRIGHTNESSUP => "Bri+",
-            _ => "Key",
+            /// Standard `KEY_*` evdev name for this keycode, if supported.
+            #[must_use]
+            pub const fn name(self) -> Option<&'static str> {
+                match self {
+                    $( Self::$const_name => Some($evdev_name), )*
+                    _ => None,
+                }
+            }
+
+            /// Resolve a standard `KEY_*` name from a JSON layout file.
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $( $evdev_name => Self::$const_name, )*
+                    _ => return None,
+                })
+            }
+
+            /// Human-readable short key name shown in the Panel Editor Inspector.
+            #[must_use]
+            pub const fn short_name(self) -> &'static str {
+                match self {
+                    $( Self::$const_name => $short_name, )*
+                    _ => "Key",
+                }
+            }
+
+            /// Complete set of evdev keycodes registered on a virtual uinput device.
+            #[must_use]
+            pub const fn all_supported() -> &'static [Self] {
+                &[
+                    $( Self::$const_name, )*
+                ]
+            }
         }
-    }
+    };
+}
 
+define_keycodes! {
+    ESC => (1, "KEY_ESC", "ESC"),
+    KEY_1 => (2, "KEY_1", "1"),
+    KEY_2 => (3, "KEY_2", "2"),
+    KEY_3 => (4, "KEY_3", "3"),
+    KEY_4 => (5, "KEY_4", "4"),
+    KEY_5 => (6, "KEY_5", "5"),
+    KEY_6 => (7, "KEY_6", "6"),
+    KEY_7 => (8, "KEY_7", "7"),
+    KEY_8 => (9, "KEY_8", "8"),
+    KEY_9 => (10, "KEY_9", "9"),
+    KEY_0 => (11, "KEY_0", "0"),
+    MINUS => (12, "KEY_MINUS", "-"),
+    EQUAL => (13, "KEY_EQUAL", "="),
+    BACKSPACE => (14, "KEY_BACKSPACE", "Backspace"),
+    TAB => (15, "KEY_TAB", "Tab"),
+    Q => (16, "KEY_Q", "Q"),
+    W => (17, "KEY_W", "W"),
+    E => (18, "KEY_E", "E"),
+    R => (19, "KEY_R", "R"),
+    T => (20, "KEY_T", "T"),
+    Y => (21, "KEY_Y", "Y"),
+    U => (22, "KEY_U", "U"),
+    I => (23, "KEY_I", "I"),
+    O => (24, "KEY_O", "O"),
+    P => (25, "KEY_P", "P"),
+    LEFTBRACE => (26, "KEY_LEFTBRACE", "["),
+    RIGHTBRACE => (27, "KEY_RIGHTBRACE", "]"),
+    ENTER => (28, "KEY_ENTER", "Enter"),
+    LEFTCTRL => (29, "KEY_LEFTCTRL", "Ctrl"),
+    A => (30, "KEY_A", "A"),
+    S => (31, "KEY_S", "S"),
+    D => (32, "KEY_D", "D"),
+    F => (33, "KEY_F", "F"),
+    G => (34, "KEY_G", "G"),
+    H => (35, "KEY_H", "H"),
+    J => (36, "KEY_J", "J"),
+    K => (37, "KEY_K", "K"),
+    L => (38, "KEY_L", "L"),
+    SEMICOLON => (39, "KEY_SEMICOLON", ";"),
+    APOSTROPHE => (40, "KEY_APOSTROPHE", "'"),
+    GRAVE => (41, "KEY_GRAVE", "`"),
+    LEFTSHIFT => (42, "KEY_LEFTSHIFT", "LShift"),
+    BACKSLASH => (43, "KEY_BACKSLASH", "\\"),
+    Z => (44, "KEY_Z", "Z"),
+    X => (45, "KEY_X", "X"),
+    C => (46, "KEY_C", "C"),
+    V => (47, "KEY_V", "V"),
+    B => (48, "KEY_B", "B"),
+    N => (49, "KEY_N", "N"),
+    M => (50, "KEY_M", "M"),
+    COMMA => (51, "KEY_COMMA", ","),
+    DOT => (52, "KEY_DOT", "."),
+    SLASH => (53, "KEY_SLASH", "/"),
+    RIGHTSHIFT => (54, "KEY_RIGHTSHIFT", "RShift"),
+    KPASTERISK => (55, "KEY_KPASTERISK", "KP*"),
+    LEFTALT => (56, "KEY_LEFTALT", "Alt"),
+    SPACE => (57, "KEY_SPACE", "Space"),
+    CAPSLOCK => (58, "KEY_CAPSLOCK", "CapsLock"),
+    F1 => (59, "KEY_F1", "F1"),
+    F2 => (60, "KEY_F2", "F2"),
+    F3 => (61, "KEY_F3", "F3"),
+    F4 => (62, "KEY_F4", "F4"),
+    F5 => (63, "KEY_F5", "F5"),
+    F6 => (64, "KEY_F6", "F6"),
+    F7 => (65, "KEY_F7", "F7"),
+    F8 => (66, "KEY_F8", "F8"),
+    F9 => (67, "KEY_F9", "F9"),
+    F10 => (68, "KEY_F10", "F10"),
+    NUMLOCK => (69, "KEY_NUMLOCK", "NumLock"),
+    KP7 => (71, "KEY_KP7", "KP7"),
+    KP8 => (72, "KEY_KP8", "KP8"),
+    KP9 => (73, "KEY_KP9", "KP9"),
+    KPMINUS => (74, "KEY_KPMINUS", "KP-"),
+    KP4 => (75, "KEY_KP4", "KP4"),
+    KP5 => (76, "KEY_KP5", "KP5"),
+    KP6 => (77, "KEY_KP6", "KP6"),
+    KPPLUS => (78, "KEY_KPPLUS", "KP+"),
+    KP1 => (79, "KEY_KP1", "KP1"),
+    KP2 => (80, "KEY_KP2", "KP2"),
+    KP3 => (81, "KEY_KP3", "KP3"),
+    KP0 => (82, "KEY_KP0", "KP0"),
+    KPDOT => (83, "KEY_KPDOT", "KP."),
+    F11 => (87, "KEY_F11", "F11"),
+    F12 => (88, "KEY_F12", "F12"),
+    KPENTER => (96, "KEY_KPENTER", "KPEnter"),
+    RIGHTCTRL => (97, "KEY_RIGHTCTRL", "RCtrl"),
+    KPSLASH => (98, "KEY_KPSLASH", "KP/"),
+    SYSRQ => (99, "KEY_SYSRQ", "Screenshot"),
+    RIGHTALT => (100, "KEY_RIGHTALT", "AltGr"),
+    HOME => (102, "KEY_HOME", "Home"),
+    UP => (103, "KEY_UP", "Up"),
+    PAGEUP => (104, "KEY_PAGEUP", "PgUp"),
+    LEFT => (105, "KEY_LEFT", "Left"),
+    RIGHT => (106, "KEY_RIGHT", "Right"),
+    END => (107, "KEY_END", "End"),
+    DOWN => (108, "KEY_DOWN", "Down"),
+    PAGEDOWN => (109, "KEY_PAGEDOWN", "PgDn"),
+    INSERT => (110, "KEY_INSERT", "Insert"),
+    DELETE => (111, "KEY_DELETE", "Delete"),
+    MUTE => (113, "KEY_MUTE", "Mute"),
+    VOLUMEDOWN => (114, "KEY_VOLUMEDOWN", "Vol-"),
+    VOLUMEUP => (115, "KEY_VOLUMEUP", "Vol+"),
+    LEFTMETA => (125, "KEY_LEFTMETA", "Super"),
+    NEXTSONG => (163, "KEY_NEXTSONG", "MediaNext"),
+    PLAYPAUSE => (164, "KEY_PLAYPAUSE", "PlayPause"),
+    PREVIOUSSONG => (165, "KEY_PREVIOUSSONG", "MediaPrev"),
+    BRIGHTNESSDOWN => (224, "KEY_BRIGHTNESSDOWN", "Bri-"),
+    BRIGHTNESSUP => (225, "KEY_BRIGHTNESSUP", "Bri+"),
+}
+
+impl KeyCode {
     /// Map a printable ASCII character to `(evdev KeyCode, requires_shift)` for typing Text Snippets via uinput.
     #[must_use]
     pub const fn from_ascii(ch: char) -> Option<(Self, bool)> {
@@ -519,121 +343,6 @@ impl KeyCode {
             _ => return None,
         })
     }
-
-    /// Complete set of evdev keycodes registered on a virtual uinput device.
-    #[must_use]
-    pub const fn all_supported() -> &'static [Self] {
-        &[
-            Self::ESC,
-            Self::KEY_1,
-            Self::KEY_2,
-            Self::KEY_3,
-            Self::KEY_4,
-            Self::KEY_5,
-            Self::KEY_6,
-            Self::KEY_7,
-            Self::KEY_8,
-            Self::KEY_9,
-            Self::KEY_0,
-            Self::MINUS,
-            Self::EQUAL,
-            Self::BACKSPACE,
-            Self::TAB,
-            Self::Q,
-            Self::W,
-            Self::E,
-            Self::R,
-            Self::T,
-            Self::Y,
-            Self::U,
-            Self::I,
-            Self::O,
-            Self::P,
-            Self::LEFTBRACE,
-            Self::RIGHTBRACE,
-            Self::ENTER,
-            Self::LEFTCTRL,
-            Self::A,
-            Self::S,
-            Self::D,
-            Self::F,
-            Self::G,
-            Self::H,
-            Self::J,
-            Self::K,
-            Self::L,
-            Self::SEMICOLON,
-            Self::APOSTROPHE,
-            Self::GRAVE,
-            Self::LEFTSHIFT,
-            Self::BACKSLASH,
-            Self::Z,
-            Self::X,
-            Self::C,
-            Self::V,
-            Self::B,
-            Self::N,
-            Self::M,
-            Self::COMMA,
-            Self::DOT,
-            Self::SLASH,
-            Self::RIGHTSHIFT,
-            Self::KPASTERISK,
-            Self::LEFTALT,
-            Self::SPACE,
-            Self::CAPSLOCK,
-            Self::F1,
-            Self::F2,
-            Self::F3,
-            Self::F4,
-            Self::F5,
-            Self::F6,
-            Self::F7,
-            Self::F8,
-            Self::F9,
-            Self::F10,
-            Self::NUMLOCK,
-            Self::KP7,
-            Self::KP8,
-            Self::KP9,
-            Self::KPMINUS,
-            Self::KP4,
-            Self::KP5,
-            Self::KP6,
-            Self::KPPLUS,
-            Self::KP1,
-            Self::KP2,
-            Self::KP3,
-            Self::KP0,
-            Self::KPDOT,
-            Self::F11,
-            Self::F12,
-            Self::KPENTER,
-            Self::RIGHTCTRL,
-            Self::KPSLASH,
-            Self::SYSRQ,
-            Self::RIGHTALT,
-            Self::HOME,
-            Self::UP,
-            Self::PAGEUP,
-            Self::LEFT,
-            Self::RIGHT,
-            Self::END,
-            Self::DOWN,
-            Self::PAGEDOWN,
-            Self::INSERT,
-            Self::DELETE,
-            Self::MUTE,
-            Self::VOLUMEDOWN,
-            Self::VOLUMEUP,
-            Self::LEFTMETA,
-            Self::NEXTSONG,
-            Self::PLAYPAUSE,
-            Self::PREVIOUSSONG,
-            Self::BRIGHTNESSDOWN,
-            Self::BRIGHTNESSUP,
-        ]
-    }
 }
 
 /// Logical modifier keys supported by `wlboard`.
@@ -736,4 +445,81 @@ pub enum KeyRole {
     Action,
     Media,
     LayerToggle,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn all_supported_keycodes_round_trip_without_duplicates() {
+        let supported = KeyCode::all_supported();
+        assert_eq!(supported.len(), 108);
+
+        let mut seen_raw = HashSet::new();
+        let mut seen_names = HashSet::new();
+
+        for &kc in supported {
+            assert!(
+                seen_raw.insert(kc.raw()),
+                "duplicate evdev scan code {} for {kc:?}",
+                kc.raw()
+            );
+            assert_eq!(KeyCode::from_u16(kc.raw()), Some(kc));
+
+            let name = kc
+                .name()
+                .unwrap_or_else(|| panic!("supported keycode {kc:?} missing evdev name"));
+            assert!(
+                name.starts_with("KEY_"),
+                "expected KEY_* name, got {name:?}"
+            );
+            assert!(seen_names.insert(name), "duplicate evdev key name {name:?}");
+            assert_eq!(KeyCode::from_name(name), Some(kc));
+
+            let short = kc.short_name();
+            assert!(!short.is_empty());
+            assert_ne!(
+                short, "Key",
+                "supported keycode {name} fell back to generic 'Key' short_name"
+            );
+        }
+
+        // Spot-check representative codes, names, and short labels.
+        assert_eq!(KeyCode::ESC.raw(), 1);
+        assert_eq!(KeyCode::ESC.name(), Some("KEY_ESC"));
+        assert_eq!(KeyCode::ESC.short_name(), "ESC");
+        assert_eq!(KeyCode::KPASTERISK.raw(), 55);
+        assert_eq!(KeyCode::NUMLOCK.raw(), 69);
+        assert_eq!(KeyCode::KPENTER.raw(), 96);
+        assert_eq!(KeyCode::KPSLASH.raw(), 98);
+        assert_eq!(KeyCode::SYSRQ.short_name(), "Screenshot");
+        assert_eq!(KeyCode::LEFTMETA.raw(), 125);
+        assert_eq!(KeyCode::BRIGHTNESSUP.raw(), 225);
+
+        // Unknown codes and names fall back cleanly.
+        assert_eq!(KeyCode::from_u16(0), None);
+        assert_eq!(KeyCode::from_u16(9999), None);
+        assert_eq!(KeyCode(9999).name(), None);
+        assert_eq!(KeyCode(9999).short_name(), "Key");
+        assert_eq!(KeyCode::from_name("KEY_UNKNOWN"), None);
+        assert_eq!(KeyCode::from_name(""), None);
+    }
+
+    #[test]
+    fn from_ascii_maps_printable_ascii_to_supported_keycodes() {
+        let supported: HashSet<KeyCode> = KeyCode::all_supported().iter().copied().collect();
+        for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+            let (kc, shift) = KeyCode::from_ascii(ch).expect("alphanumeric ASCII must map");
+            assert!(supported.contains(&kc));
+            assert_eq!(shift, ch.is_ascii_uppercase());
+        }
+        assert_eq!(KeyCode::from_ascii(' '), Some((KeyCode::SPACE, false)));
+        assert_eq!(KeyCode::from_ascii('\n'), Some((KeyCode::ENTER, false)));
+        assert_eq!(KeyCode::from_ascii('\t'), Some((KeyCode::TAB, false)));
+        assert_eq!(KeyCode::from_ascii('!'), Some((KeyCode::KEY_1, true)));
+        assert_eq!(KeyCode::from_ascii('€'), None);
+    }
 }
