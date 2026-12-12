@@ -12,6 +12,7 @@ use std::process::Command;
 const IM_DESKTOP_PATH: &str = "/usr/share/applications/io.github.olekkut.wlboard-im.desktop";
 const ENV_CONF_FILENAME: &str = "70-wlboard-kwin.conf";
 const SDDM_CONF_PATH: &str = "/etc/sddm.conf.d/70-wlboard.conf";
+const INSTALLED_SDDM_SCRIPT_PATHS: &[&str] = &["/usr/share/wlboard/scripts/setup-sddm.sh"];
 
 /// Detected KDE Plasma Lockscreen & SDDM integration status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -164,16 +165,23 @@ pub fn disable_kde_lockscreen_mouse_override() -> Result<String, String> {
     Ok("Removed KWIN_IM_SHOW_ALWAYS override (log out & back in to apply).".to_owned())
 }
 
+fn find_sddm_script_in<I, P>(candidates: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    candidates.into_iter().find_map(|candidate| {
+        let path = candidate.as_ref();
+        let has_parent_dir = path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        (path.is_absolute() && !has_parent_dir && path.is_file()).then(|| path.to_path_buf())
+    })
+}
+
 fn find_sddm_script() -> Option<PathBuf> {
-    let installed = PathBuf::from("/usr/share/wlboard/scripts/setup-sddm.sh");
-    if installed.exists() {
-        return Some(installed);
-    }
-    let local = PathBuf::from("packaging/deb/setup-sddm.sh");
-    if local.exists() {
-        return Some(local);
-    }
-    None
+    // Only allow installed absolute paths because the script is executed as root via `pkexec`.
+    find_sddm_script_in(INSTALLED_SDDM_SCRIPT_PATHS)
 }
 
 /// Enable `wlboard` on the SDDM Wayland login screen via standard GUI Polkit (`pkexec`) prompt.
@@ -392,7 +400,102 @@ pub fn remove_kwin_input_method_in_file(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    static CWD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CwdRestore {
+        original: PathBuf,
+        temp_dir: PathBuf,
+    }
+
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original);
+            let _ = fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    #[test]
+    fn find_sddm_script_never_returns_cwd_relative_fallback() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().expect("lock cwd");
+        let original_cwd = std::env::current_dir().expect("read cwd");
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_sddm_cwd_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let rel_script = Path::new("packaging/deb/setup-sddm.sh");
+        let full_script = dir.join(rel_script);
+        fs::create_dir_all(full_script.parent().expect("script parent")).expect("mkdir");
+        fs::write(&full_script, "#!/bin/sh\nexit 0\n").expect("write fake script");
+
+        let _restore = CwdRestore {
+            original: original_cwd,
+            temp_dir: dir.clone(),
+        };
+
+        std::env::set_current_dir(&dir).expect("chdir to temp dir");
+        assert!(rel_script.is_file(), "test fixture should exist in CWD");
+
+        let found = find_sddm_script();
+        assert!(
+            found.as_deref().is_none_or(Path::is_absolute),
+            "find_sddm_script must never return a relative path, got: {found:?}"
+        );
+        assert_ne!(found.as_deref(), Some(rel_script));
+        if !INSTALLED_SDDM_SCRIPT_PATHS
+            .iter()
+            .any(|p| Path::new(p).is_file())
+        {
+            assert_eq!(found, None);
+        }
+    }
+
+    #[test]
+    fn find_sddm_script_in_only_accepts_absolute_regular_files() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().expect("lock cwd");
+        let original_cwd = std::env::current_dir().expect("read cwd");
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_sddm_candidates_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let rel_script = Path::new("packaging/deb/setup-sddm.sh");
+        let full_rel_script = dir.join(rel_script);
+        let abs_script = dir.join("installed/setup-sddm.sh");
+        fs::create_dir_all(full_rel_script.parent().expect("rel parent")).expect("mkdir rel");
+        fs::create_dir_all(abs_script.parent().expect("abs parent")).expect("mkdir abs");
+        fs::write(&full_rel_script, "#!/bin/sh\nexit 0\n").expect("write rel script");
+        fs::write(&abs_script, "#!/bin/sh\nexit 0\n").expect("write abs script");
+
+        let _restore = CwdRestore {
+            original: original_cwd,
+            temp_dir: dir.clone(),
+        };
+
+        std::env::set_current_dir(&dir).expect("chdir to temp dir");
+        assert!(rel_script.is_file(), "relative fixture should exist in CWD");
+
+        let dot_rel = Path::new("./packaging/deb/setup-sddm.sh");
+        let traversal = dir.join("installed/../packaging/deb/setup-sddm.sh");
+
+        assert_eq!(find_sddm_script_in([rel_script, dot_rel]), None);
+        assert_eq!(
+            find_sddm_script_in([dir.as_path(), traversal.as_path()]),
+            None
+        );
+        assert_eq!(
+            find_sddm_script_in([rel_script, dir.as_path(), abs_script.as_path()]),
+            Some(abs_script)
+        );
+    }
 
     #[test]
     fn updates_and_removes_kwinrc_wayland_section_without_clobbering_other_settings() {
