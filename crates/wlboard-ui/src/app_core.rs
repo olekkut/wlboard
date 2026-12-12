@@ -295,6 +295,28 @@ impl AppCore {
         vec![AppEffect::ExecuteInput(cmds), AppEffect::SaveConfigNow]
     }
 
+    /// Cancel all in-flight pointer/touch interactions (used on Wayland `wl_touch::cancel`).
+    pub fn cancel_all_interactions(&mut self) -> Vec<AppEffect> {
+        self.repeat = None;
+        let cmds = self.state.release_all();
+        self.settings_view.pointer_up();
+        self.editor_view.cancel_drag();
+        vec![
+            AppEffect::ExecuteInput(cmds),
+            AppEffect::MarkDirty(SurfaceTarget::Keyboard),
+        ]
+    }
+
+    /// Reload user config, presets, and panels when Wayland `zwp_input_method_v1::Activate`
+    /// fires so Lockscreen/SDDM reflects the user's latest desktop appearance & layouts.
+    pub fn reload_for_input_method_activation(&mut self, input_backend_status: String) {
+        let latest_cfg = AppConfig::load_default();
+        let mut refreshed = KeyboardState::new(latest_cfg, &self.preset_store, &self.panel_store);
+        refreshed.input_method_mode = true;
+        refreshed.input_backend_status = input_backend_status;
+        self.state = refreshed;
+    }
+
     /// Mark configuration dirty for debounced disk persistence.
     pub fn mark_config_dirty(&mut self, now: Instant) {
         self.config_dirty_since = Some(now);
@@ -718,11 +740,15 @@ impl AppCore {
 
     /// Route a pointer press into `SettingsView`.
     pub fn settings_pointer_down(&mut self, p: Point, now: Instant) -> PointerDownOutcome {
+        let prev_focus = self.settings_view.focused_field;
         let action = self
             .settings_view
             .pointer_down(p, &mut self.state, &self.preset_store);
         let start_window_move = action == SettingsAction::StartWindowMove;
-        let effects = self.handle_settings_action(action, now);
+        let mut effects = self.handle_settings_action(action, now);
+        if start_window_move && prev_focus != self.settings_view.focused_field {
+            effects.push(AppEffect::MarkDirty(SurfaceTarget::Settings));
+        }
         PointerDownOutcome {
             start_window_move,
             effects,
@@ -1582,5 +1608,117 @@ mod tests {
         let fx = core.shutdown_effects();
         execute_effects(&mut core, &mut backend, fx);
         assert_eq!(backend.saved_configs, 1);
+    }
+
+    #[test]
+    fn input_method_mode_and_touch_cancel_preserve_wayland_invariants() {
+        let (_tmp, mut core) = make_core_fixture("im_mode");
+        let mut backend = MockBackend::default();
+        let t0 = Instant::now();
+
+        // Enable input-method mode (lockscreen/SDDM).
+        core.input_method_mode = true;
+        core.state.input_method_mode = true;
+        let layout = KeyboardViewLayout::compute(&core.state, 900.0, 320.0);
+
+        // ToolbarOptions must be suppressed in IM mode (no Settings window on lockscreen).
+        let fx = core.handle_keyboard_hit(
+            KeyboardHit::ToolbarOptions,
+            &layout,
+            KeyboardHitContext {
+                contact: ContactId::Pointer,
+                right_click: false,
+                physical_ctrl: false,
+                open: backend.open,
+                now: t0,
+            },
+            || None,
+        );
+        assert!(fx.is_empty());
+
+        // Right-clicking ToolbarPanelCycle in IM mode cycles panels instead of opening Editor.
+        let prev_panel = core.state.config.layout.active_panel.clone();
+        let fx = core.handle_keyboard_hit(
+            KeyboardHit::ToolbarPanelCycle,
+            &layout,
+            KeyboardHitContext {
+                contact: ContactId::Pointer,
+                right_click: true,
+                physical_ctrl: false,
+                open: backend.open,
+                now: t0,
+            },
+            || None,
+        );
+        assert!(!fx.contains(&AppEffect::OpenEditor));
+        assert_ne!(core.state.config.layout.active_panel, prev_panel);
+
+        // Character key press in IM mode does NOT arm key-repeat (only non-Character keys repeat).
+        let char_idx = layout
+            .keys
+            .iter()
+            .position(|k| {
+                matches!(k.resolved.grid.action, GridKeyAction::LayoutKey { .. })
+                    && k.resolved.grid.role == KeyRole::Character
+            })
+            .expect("character key");
+        let fx = core.handle_keyboard_hit(
+            KeyboardHit::Key(char_idx),
+            &layout,
+            KeyboardHitContext {
+                contact: ContactId::Touch(1),
+                right_click: false,
+                physical_ctrl: false,
+                open: backend.open,
+                now: t0,
+            },
+            || None,
+        );
+        execute_effects(&mut core, &mut backend, fx);
+        assert!(core.repeat.is_none());
+
+        // Backspace (Action role) DOES arm repeat in IM mode, and cancel_all_interactions clears it.
+        let bksp_idx = layout
+            .keys
+            .iter()
+            .position(|k| {
+                matches!(
+                    k.resolved.grid.action,
+                    GridKeyAction::FixedKey {
+                        keycode: KeyCode::BACKSPACE
+                    }
+                )
+            })
+            .expect("backspace key");
+        let fx = core.handle_keyboard_hit(
+            KeyboardHit::Key(bksp_idx),
+            &layout,
+            KeyboardHitContext {
+                contact: ContactId::Touch(2),
+                right_click: false,
+                physical_ctrl: false,
+                open: backend.open,
+                now: t0,
+            },
+            || None,
+        );
+        execute_effects(&mut core, &mut backend, fx);
+        assert!(core.repeat.is_some());
+
+        let cancel_fx = core.cancel_all_interactions();
+        assert!(cancel_fx.contains(&AppEffect::MarkDirty(SurfaceTarget::Keyboard)));
+        execute_effects(&mut core, &mut backend, cancel_fx);
+        assert!(core.repeat.is_none());
+
+        // Settings header click while a text field is focused requests window move AND marks dirty.
+        core.settings_view.focused_field = Some(crate::settings_view::FocusedField::PresetName);
+        let outcome = core.settings_pointer_down(Point::new(10.0, 10.0), t0);
+        assert!(outcome.start_window_move);
+        assert_eq!(core.settings_view.focused_field, None);
+        assert!(
+            outcome
+                .effects
+                .contains(&AppEffect::MarkDirty(SurfaceTarget::Settings))
+        );
     }
 }
