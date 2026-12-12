@@ -31,8 +31,8 @@ use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::Event as X11Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux, ConnectionExt,
-    CreateGCAux, CreateWindowAux, EventMask, Gcontext, ImageFormat, KeyButMask, PropMode,
-    VisualClass, Visualid, Window, WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, Gcontext, ImageFormat, KeyButMask, NotifyMode,
+    PropMode, VisualClass, Visualid, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -516,7 +516,7 @@ impl X11Runtime {
             | EventMask::LEAVE_WINDOW
             | EventMask::STRUCTURE_NOTIFY;
         if !non_focus_stealing {
-            events |= EventMask::KEY_PRESS | EventMask::KEY_RELEASE;
+            events |= EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE;
         }
 
         let aux = CreateWindowAux::new()
@@ -769,8 +769,17 @@ impl X11Runtime {
         if let Some(slot) = self.editor_win.take() {
             self.destroy_window_slot(slot);
         }
+        if self
+            .editor_view
+            .commit_text_edit(&mut self.state, &self.panel_store)
+            == PanelEditorAction::PanelsChanged
+        {
+            self.mark_config_dirty();
+        }
         self.state.panel_editor_open = false;
-        self.editor_view.focused_field = None;
+        self.editor_view.cancel_drag();
+        self.sync_tray_state();
+        self.mark_settings_dirty();
         self.mark_keyboard_dirty();
     }
 
@@ -1033,11 +1042,18 @@ impl X11Runtime {
                         self.send_wm_moveresize(e.event, e.root_x, e.root_y, dir);
                         return;
                     }
+                    let prev_focus = self.editor_view.focused_field;
                     let action =
                         self.editor_view
                             .pointer_down(p, &mut self.state, &self.panel_store);
                     if action == PanelEditorAction::StartWindowMove {
                         self.send_wm_moveresize(e.event, e.root_x, e.root_y, MOVERESIZE_MOVE);
+                        if prev_focus != self.editor_view.focused_field {
+                            self.sync_tray_state();
+                            self.mark_keyboard_dirty();
+                            self.mark_settings_dirty();
+                            self.mark_editor_dirty();
+                        }
                     }
                     self.handle_editor_action(action);
                 }
@@ -1116,6 +1132,20 @@ impl X11Runtime {
                         .release_contact(ContactId::Pointer, Instant::now());
                     self.input.execute(&cmds);
                     self.mark_keyboard_dirty();
+                }
+            }
+            X11Event::FocusOut(e) => {
+                if e.mode == NotifyMode::NORMAL
+                    && self
+                        .editor_win
+                        .as_ref()
+                        .is_some_and(|ed| ed.window == e.event)
+                    && self.editor_view.has_active_text_edit()
+                {
+                    let action = self
+                        .editor_view
+                        .commit_text_edit(&mut self.state, &self.panel_store);
+                    self.handle_editor_action(action);
                 }
             }
             X11Event::KeyPress(e) => {

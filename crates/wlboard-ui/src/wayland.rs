@@ -974,10 +974,18 @@ impl WlboardRuntime {
         if let Some(e) = self.editor_surface.take() {
             self.clear_surface_tracking(&e.window.wl_surface().id());
         }
+        if self
+            .editor_view
+            .commit_text_edit(&mut self.state, &self.panel_store)
+            == PanelEditorAction::PanelsChanged
+        {
+            self.mark_config_dirty();
+        }
         self.state.panel_editor_open = false;
-        self.editor_view.focused_field = None;
         self.editor_view.cancel_drag();
         self.release_pool_if_hidden();
+        self.sync_tray_state();
+        self.mark_settings_dirty();
         self.mark_keyboard_dirty();
     }
 
@@ -2416,8 +2424,11 @@ impl PointerHandler for WlboardRuntime {
                                 let _ = conn.flush();
                             }
                             if prev_focus != self.editor_view.focused_field {
+                                self.sync_tray_state();
+                                self.mark_keyboard_dirty();
+                                self.mark_settings_dirty();
                                 self.mark_editor_dirty();
-                                self.redraw_editor_if_needed(qh);
+                                self.redraw_dirty(qh);
                             }
                             continue;
                         }
@@ -2490,8 +2501,11 @@ impl TouchHandler for WlboardRuntime {
                         let _ = conn.flush();
                     }
                     if prev_focus != self.editor_view.focused_field {
+                        self.sync_tray_state();
+                        self.mark_keyboard_dirty();
+                        self.mark_settings_dirty();
                         self.mark_editor_dirty();
-                        self.redraw_editor_if_needed(qh);
+                        self.redraw_dirty(qh);
                     }
                     return;
                 }
@@ -2622,6 +2636,12 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                 if state.input_tracker.on_keyboard_leave(&surface.id()) {
                     state.physical_shift_held = false;
                     state.physical_ctrl_held = false;
+                }
+                if state.is_editor_surface(&surface) && state.editor_view.has_active_text_edit() {
+                    let action = state
+                        .editor_view
+                        .commit_text_edit(&mut state.state, &state.panel_store);
+                    state.handle_editor_action(action, qh);
                 }
             }
             wl_keyboard::Event::Key {
