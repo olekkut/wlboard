@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use wlboard_core::{KeyCode, LayoutDefinition};
+use wlboard_core::{KeyCode, LayoutDefinition, is_case_pair};
 
 /// Convert a single UTF-8 display string into an XKB keysym name (`UXXXX` or standard name).
 fn label_to_xkb_sym(label: &str) -> String {
@@ -56,12 +56,20 @@ xkb_keycodes "wlboard_evdev" {
     <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56; <AB06> = 57;
     <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;
     <RTSH> = 62;
+    <KPMU> = 63;
     <LALT> = 64;
     <SPCE> = 65;
     <CAPS> = 66;
     <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;
-    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
+    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76;
+    <NMLK> = 77;
+    <KP7>  = 79; <KP8>  = 80; <KP9>  = 81; <KPSU> = 82;
+    <KP4>  = 83; <KP5>  = 84; <KP6>  = 85; <KPAD> = 86;
+    <KP1>  = 87; <KP2>  = 88; <KP3>  = 89; <KP0>  = 90; <KPDL> = 91;
+    <FK11> = 95; <FK12> = 96;
+    <KPEN> = 104;
     <RCTL> = 105;
+    <KPDV> = 106;
     <PRSC> = 107;
     <RALT> = 108;
     <HOME> = 110;
@@ -86,7 +94,7 @@ xkb_keycodes "wlboard_evdev" {
 };
 
 xkb_types "wlboard_types" {
-    virtual_modifiers LevelThree, Alt, Super;
+    virtual_modifiers LevelThree, Alt, Super, NumLock;
     type "ONE_LEVEL" {
         modifiers = none;
         level_name[Level1] = "Any";
@@ -104,6 +112,29 @@ xkb_types "wlboard_types" {
         level_name[Level1] = "Base";
         level_name[Level2] = "Caps";
     };
+    type "FOUR_LEVEL" {
+        modifiers = Shift+LevelThree;
+        map[Shift] = Level2;
+        map[LevelThree] = Level3;
+        map[Shift+LevelThree] = Level4;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+        level_name[Level3] = "AltGr";
+        level_name[Level4] = "AltGr+Shift";
+    };
+    type "FOUR_LEVEL_SEMIALPHABETIC" {
+        modifiers = Shift+Lock+LevelThree;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        map[LevelThree] = Level3;
+        map[Shift+LevelThree] = Level4;
+        map[Lock+LevelThree] = Level3;
+        map[Shift+Lock+LevelThree] = Level4;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+        level_name[Level3] = "AltGr";
+        level_name[Level4] = "AltGr+Shift";
+    };
     type "FOUR_LEVEL_ALPHABETIC" {
         modifiers = Shift+Lock+LevelThree;
         map[Shift] = Level2;
@@ -111,6 +142,7 @@ xkb_types "wlboard_types" {
         map[LevelThree] = Level3;
         map[Shift+LevelThree] = Level4;
         map[Lock+LevelThree] = Level4;
+        map[Shift+Lock+LevelThree] = Level3;
         level_name[Level1] = "Base";
         level_name[Level2] = "Shift";
         level_name[Level3] = "AltGr";
@@ -119,12 +151,16 @@ xkb_types "wlboard_types" {
 };
 
 xkb_compatibility "wlboard_compat" {
-    virtual_modifiers LevelThree, Alt, Super;
+    virtual_modifiers LevelThree, Alt, Super, NumLock;
     interpret Shift_L { action = SetMods(modifiers=Shift); };
     interpret Shift_R { action = SetMods(modifiers=Shift); };
     interpret Control_L { action = SetMods(modifiers=Control); };
     interpret Control_R { action = SetMods(modifiers=Control); };
     interpret Caps_Lock { action = LockMods(modifiers=Lock); };
+    interpret Num_Lock {
+        virtualModifier = NumLock;
+        action = LockMods(modifiers=modMapMods);
+    };
     interpret Alt_L {
         virtualModifier = Alt;
         action = SetMods(modifiers=modMapMods);
@@ -203,26 +239,37 @@ xkb_symbols "wlboard_symbols" {
         let altgr_override = layout.altgr.get(&key.code);
         let l1 = label_to_xkb_sym(&key.normal);
         let l2 = label_to_xkb_sym(&key.shift);
-        let l3 = key
+        let altgr_raw = key
             .altgr
             .as_deref()
-            .or_else(|| altgr_override.map(|p| p.normal.as_str()))
-            .map(label_to_xkb_sym);
-        let l4 = key
+            .or_else(|| altgr_override.map(|p| p.normal.as_str()));
+        let altgr_shift_raw = key
             .altgr_shift
             .as_deref()
-            .or_else(|| altgr_override.map(|p| p.shift.as_str()))
-            .map(label_to_xkb_sym);
+            .or_else(|| altgr_override.map(|p| p.shift.as_str()));
+        let base_cased = is_case_pair(&key.normal, &key.shift);
 
-        if let Some(a3) = l3 {
-            let a4 = l4.unwrap_or_else(|| a3.clone());
+        if let Some(raw_l3) = altgr_raw {
+            let a3 = label_to_xkb_sym(raw_l3);
+            let a4 = altgr_shift_raw
+                .map(label_to_xkb_sym)
+                .unwrap_or_else(|| a3.clone());
+            let altgr_cased = altgr_shift_raw.is_some_and(|raw_l4| is_case_pair(raw_l3, raw_l4));
+            let ktype = match (base_cased, altgr_cased) {
+                (true, true) => "FOUR_LEVEL_ALPHABETIC",
+                (true, false) => "FOUR_LEVEL_SEMIALPHABETIC",
+                (false, _) => "FOUR_LEVEL",
+            };
             let _ = writeln!(
                 out,
-                "    key {tag} {{ type = \"FOUR_LEVEL_ALPHABETIC\", [ {l1}, {l2}, {a3}, {a4} ] }};"
+                "    key {tag} {{ type = \"{ktype}\", [ {l1}, {l2}, {a3}, {a4} ] }};"
             );
         } else {
-            let is_alpha = key.normal.chars().next().is_some_and(|c| c.is_alphabetic());
-            let ktype = if is_alpha { "ALPHABETIC" } else { "TWO_LEVEL" };
+            let ktype = if base_cased {
+                "ALPHABETIC"
+            } else {
+                "TWO_LEVEL"
+            };
             let _ = writeln!(
                 out,
                 "    key {tag} {{ type = \"{ktype}\", [ {l1}, {l2} ] }};"
@@ -268,6 +315,23 @@ xkb_symbols "wlboard_symbols" {
     key <FK10> { [ F10 ] };
     key <FK11> { [ F11 ] };
     key <FK12> { [ F12 ] };
+    key <NMLK> { [ Num_Lock ] };
+    key <KPDV> { [ KP_Divide ] };
+    key <KPMU> { [ KP_Multiply ] };
+    key <KPSU> { [ KP_Subtract ] };
+    key <KPAD> { [ KP_Add ] };
+    key <KPEN> { [ KP_Enter ] };
+    key <KP7>  { [ KP_7 ] };
+    key <KP8>  { [ KP_8 ] };
+    key <KP9>  { [ KP_9 ] };
+    key <KP4>  { [ KP_4 ] };
+    key <KP5>  { [ KP_5 ] };
+    key <KP6>  { [ KP_6 ] };
+    key <KP1>  { [ KP_1 ] };
+    key <KP2>  { [ KP_2 ] };
+    key <KP3>  { [ KP_3 ] };
+    key <KP0>  { [ KP_0 ] };
+    key <KPDL> { [ KP_Decimal ] };
     key <MUTE> { [ XF86AudioMute ] };
     key <VOL-> { [ XF86AudioLowerVolume ] };
     key <VOL+> { [ XF86AudioRaiseVolume ] };
@@ -281,6 +345,7 @@ xkb_symbols "wlboard_symbols" {
     modifier_map Lock    { <CAPS> };
     modifier_map Control { <LCTL>, <RCTL> };
     modifier_map Mod1    { <LALT> };
+    modifier_map Mod2    { <NMLK> };
     modifier_map Mod4    { <LWIN> };
     modifier_map Mod5    { <RALT> };
 };
@@ -332,12 +397,222 @@ fn keycode_to_xkb_tag() -> HashMap<KeyCode, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use wlboard_core::{BUILTIN_LAYOUT_CODES, LayoutRegistry};
+    use wlboard_core::{
+        BUILTIN_LAYOUT_CODES, GridKeyAction, KeyCode, LayoutRegistry, build_numpad_nav_panel,
+    };
 
     use super::*;
+
+    fn parse_xkb_keycodes(keymap: &str) -> HashMap<u16, String> {
+        let start = keymap
+            .find("xkb_keycodes")
+            .expect("xkb_keycodes section must exist");
+        let body_start = start + keymap[start..].find('{').expect("keycodes open brace") + 1;
+        let body_end = body_start + keymap[body_start..].find("};").expect("keycodes close");
+        let section = &keymap[body_start..body_end];
+
+        let mut map = HashMap::new();
+        for stmt in section.split(';') {
+            let stmt = stmt.trim();
+            if let Some((lhs, rhs)) = stmt.split_once('=') {
+                let tag = lhs.trim();
+                if tag.starts_with('<')
+                    && tag.ends_with('>')
+                    && let Ok(code) = rhs.trim().parse::<u16>()
+                {
+                    map.insert(code, tag.to_owned());
+                }
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn generated_xkb_keymap_maps_all_numpad_and_supported_keycodes() {
+        let reg = LayoutRegistry::new();
+        let keymap = build_xkb_keymap(reg.get("en"));
+        let keycodes = parse_xkb_keycodes(&keymap);
+        let symbols_start = keymap
+            .find("xkb_symbols")
+            .expect("xkb_symbols section must exist");
+        let symbols_section = &keymap[symbols_start..];
+
+        let expected_keypad = [
+            (KeyCode::NUMLOCK, "<NMLK>", "Num_Lock"),
+            (KeyCode::KPSLASH, "<KPDV>", "KP_Divide"),
+            (KeyCode::KPASTERISK, "<KPMU>", "KP_Multiply"),
+            (KeyCode::KPMINUS, "<KPSU>", "KP_Subtract"),
+            (KeyCode::KPPLUS, "<KPAD>", "KP_Add"),
+            (KeyCode::KPENTER, "<KPEN>", "KP_Enter"),
+            (KeyCode::KP7, "<KP7>", "KP_7"),
+            (KeyCode::KP8, "<KP8>", "KP_8"),
+            (KeyCode::KP9, "<KP9>", "KP_9"),
+            (KeyCode::KP4, "<KP4>", "KP_4"),
+            (KeyCode::KP5, "<KP5>", "KP_5"),
+            (KeyCode::KP6, "<KP6>", "KP_6"),
+            (KeyCode::KP1, "<KP1>", "KP_1"),
+            (KeyCode::KP2, "<KP2>", "KP_2"),
+            (KeyCode::KP3, "<KP3>", "KP_3"),
+            (KeyCode::KP0, "<KP0>", "KP_0"),
+            (KeyCode::KPDOT, "<KPDL>", "KP_Decimal"),
+        ];
+
+        for (kc, expected_tag, expected_sym) in expected_keypad {
+            let xkb_code = kc.raw() + 8;
+            assert_eq!(
+                keycodes.get(&xkb_code).map(String::as_str),
+                Some(expected_tag),
+                "missing or mismatched xkb_keycodes entry for {kc:?} (XKB {xkb_code})"
+            );
+            let has_mapping = symbols_section.lines().any(|line| {
+                line.contains(&format!("key {expected_tag}"))
+                    && line.contains(&format!("[ {expected_sym} ]"))
+            });
+            assert!(
+                has_mapping,
+                "missing xkb_symbols mapping {expected_tag} -> {expected_sym}"
+            );
+        }
+
+        // Every keycode used by the Numpad & Nav panel and every supported evdev keycode
+        // must have both an xkb_keycodes entry (evdev + 8) and a symbol mapping.
+        let numpad = build_numpad_nav_panel();
+        for key in &numpad.keys {
+            let kc = match key.action {
+                GridKeyAction::FixedKey { keycode }
+                | GridKeyAction::LayoutKey { keycode }
+                | GridKeyAction::Shortcut { keycode, .. } => Some(keycode),
+                _ => None,
+            };
+            if let Some(kc) = kc {
+                let xkb_code = kc.raw() + 8;
+                let tag = keycodes
+                    .get(&xkb_code)
+                    .unwrap_or_else(|| panic!("numpad key {} missing XKB code {xkb_code}", key.id));
+                assert!(
+                    symbols_section.contains(&format!("key {tag}")),
+                    "numpad key {} tag {tag} missing from xkb_symbols",
+                    key.id
+                );
+            }
+        }
+
+        for &kc in KeyCode::all_supported() {
+            let xkb_code = kc.raw() + 8;
+            let tag = keycodes
+                .get(&xkb_code)
+                .unwrap_or_else(|| panic!("supported keycode {kc:?} missing XKB code {xkb_code}"));
+            assert!(
+                symbols_section.contains(&format!("key {tag}")),
+                "supported keycode {kc:?} tag {tag} missing from xkb_symbols"
+            );
+        }
+
+        assert!(symbols_section.contains("modifier_map Mod2"));
+    }
+
+    #[test]
+    fn xkb_keymap_uses_two_level_for_caseless_and_non_case_paired_keys() {
+        let reg = LayoutRegistry::new();
+
+        let key_line = |layout: &str, tag: &str| -> String {
+            let keymap = build_xkb_keymap(reg.get(layout));
+            let symbols_start = keymap.find("xkb_symbols").expect("xkb_symbols");
+            keymap[symbols_start..]
+                .lines()
+                .find(|l| l.contains(&format!("key {tag}")))
+                .unwrap_or_else(|| panic!("missing key {tag} in {layout}"))
+                .to_owned()
+        };
+
+        // Caseless scripts and non-case-paired keys must NOT be ALPHABETIC (CapsLock-sensitive).
+        assert!(
+            key_line("ar", "<AD01>").contains("\"TWO_LEVEL\""),
+            "Arabic KEY_Q must be TWO_LEVEL, got: {}",
+            key_line("ar", "<AD01>")
+        );
+        assert!(
+            key_line("he", "<AD03>").contains("\"FOUR_LEVEL\""),
+            "Hebrew KEY_E (with AltGr €) must be FOUR_LEVEL, got: {}",
+            key_line("he", "<AD03>")
+        );
+        assert!(
+            key_line("he", "<AD04>").contains("\"TWO_LEVEL\""),
+            "Hebrew KEY_R must be TWO_LEVEL, got: {}",
+            key_line("he", "<AD04>")
+        );
+        assert!(
+            key_line("fr", "<AC11>").contains("\"TWO_LEVEL\""),
+            "French ù/% must be TWO_LEVEL, got: {}",
+            key_line("fr", "<AC11>")
+        );
+
+        // True case pairs must stay ALPHABETIC (or FOUR_LEVEL_ALPHABETIC / FOUR_LEVEL_SEMIALPHABETIC).
+        assert!(key_line("en", "<AC01>").contains("\"ALPHABETIC\""));
+        assert!(key_line("uk", "<AC01>").contains("\"ALPHABETIC\""));
+        assert!(key_line("pl", "<AC01>").contains("\"FOUR_LEVEL_ALPHABETIC\""));
+        assert!(key_line("de", "<AD01>").contains("\"FOUR_LEVEL_SEMIALPHABETIC\""));
+    }
+
+    #[test]
+    fn xkbcomp_preserves_keypad_keycodes_and_symbols() {
+        let has_xkbcomp = Command::new("xkbcomp").arg("-version").output().is_ok();
+        if !has_xkbcomp {
+            return;
+        }
+
+        let reg = LayoutRegistry::new();
+        let keymap = build_xkb_keymap(reg.get("en"));
+        let mut child = Command::new("xkbcomp")
+            .args(["-w", "0", "-xkb", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xkbcomp");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(keymap.as_bytes())
+            .expect("write keymap");
+        let out = child.wait_with_output().expect("wait xkbcomp");
+        assert!(
+            out.status.success(),
+            "xkbcomp -xkb failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let compiled = String::from_utf8_lossy(&out.stdout);
+        for sym in [
+            "Num_Lock",
+            "KP_Divide",
+            "KP_Multiply",
+            "KP_Subtract",
+            "KP_Add",
+            "KP_Enter",
+            "KP_0",
+            "KP_1",
+            "KP_2",
+            "KP_3",
+            "KP_4",
+            "KP_5",
+            "KP_6",
+            "KP_7",
+            "KP_8",
+            "KP_9",
+            "KP_Decimal",
+        ] {
+            assert!(
+                compiled.contains(sym),
+                "compiled XKB output missing keypad keysym {sym}"
+            );
+        }
+    }
 
     #[test]
     fn generated_xkb_keymaps_compile_with_xkbcomp() {

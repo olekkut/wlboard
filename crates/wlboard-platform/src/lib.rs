@@ -5,10 +5,12 @@
 //! - Single-instance IPC service (`io.github.olekkut.wlboard`)
 
 pub mod dev;
+pub mod ini;
 pub mod input;
 pub mod ipc;
 pub mod kde_setup;
 pub mod layout_sync;
+pub mod process;
 pub mod tray;
 
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,7 +23,8 @@ use zbus::connection::Builder as ConnectionBuilder;
 
 pub use dev::{BackendOverride, DevOverrides, dev_overrides, install_dev_overrides};
 pub use input::{
-    InputBackend, InputError, InputManager, STUCK_KEY_TIMEOUT, WaylandInputMethodBackend,
+    ActiveKeymap, InputBackend, InputError, InputManager, KeyLevels, KeyStroke, STUCK_KEY_TIMEOUT,
+    WaylandInputMethodBackend, keysym_to_char, resolve_snippet_char, xkb_keysym_name_to_char,
 };
 pub use ipc::{APP_BUS_NAME, APP_OBJECT_PATH, IpcCommand, try_send_ipc_command};
 pub use kde_setup::{

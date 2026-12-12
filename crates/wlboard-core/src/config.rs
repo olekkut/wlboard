@@ -32,6 +32,7 @@ pub enum KeycapStyle {
 
 /// Floating overlay geometry persisted across sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowGeometry {
     pub x: i32,
     pub y: i32,
@@ -211,13 +212,8 @@ impl AppConfig {
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let mut sanitized = self.clone();
         sanitized.clamp();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let serialized = toml::to_string_pretty(&sanitized)?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, path)?;
+        crate::fs_util::atomic_write(path, serialized.as_bytes())?;
         Ok(())
     }
 
@@ -263,5 +259,50 @@ mod tests {
         assert_eq!(loaded.window.width, MIN_WINDOW_WIDTH);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_config_toml_preserves_present_fields_and_defaults_missing_ones() {
+        let partial_toml = r#"
+active_preset = "MyTheme"
+
+[window]
+x = 250
+width = 900
+
+[layout]
+active = "pl"
+
+[appearance]
+base = "slate"
+opacity = 0.85
+
+[appearance.colors]
+accent = { r = 16, g = 185, b = 129, a = 255 }
+"#;
+
+        let cfg: AppConfig = toml::from_str(partial_toml).expect("partial TOML should deserialize");
+        let default_win = WindowGeometry::default();
+        let default_app = AppearanceSettings::default();
+        let default_colors = crate::theme::ThemeColors::default();
+
+        assert_eq!(cfg.active_preset.as_deref(), Some("MyTheme"));
+        assert_eq!(cfg.window.x, 250);
+        assert_eq!(cfg.window.width, 900);
+        assert_eq!(cfg.window.y, default_win.y);
+        assert_eq!(cfg.window.height, default_win.height);
+
+        assert_eq!(cfg.layout.active, "pl");
+        assert_eq!(cfg.layout.active_panel, PANEL_STANDARD);
+
+        assert_eq!(cfg.appearance.base, ThemeBase::Slate);
+        assert!((cfg.appearance.opacity - 0.85).abs() < f32::EPSILON);
+        assert_eq!(cfg.appearance.font_weight, default_app.font_weight);
+        assert_eq!(cfg.appearance.keycap_shadow, default_app.keycap_shadow);
+        assert!((cfg.appearance.corner_radius - default_app.corner_radius).abs() < f32::EPSILON);
+
+        assert_eq!(cfg.appearance.colors.accent, Color::rgb(16, 185, 129));
+        assert_eq!(cfg.appearance.colors.window_bg, default_colors.window_bg);
+        assert_eq!(cfg.appearance.colors.text_icon, default_colors.text_icon);
     }
 }

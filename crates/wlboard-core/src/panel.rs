@@ -1,7 +1,7 @@
 //! Unified 2D 0.5-unit snap-grid panel model, 4 built-in starter panels
 //! (`Standard`, `Compact TV`, `Numpad & Nav`, `Shortcuts & Media`), and JSON `PanelStore`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -203,7 +203,7 @@ impl ResolvedGridKey {
                     .clone()
                     .or_else(|| altgr_override.map(|p| p.shift.clone()));
                 has_altgr = altgr.is_some();
-                is_alphabetic = normal.chars().next().is_some_and(char::is_alphabetic);
+                is_alphabetic = crate::layout::is_case_pair(&normal, &shift);
             }
         }
 
@@ -226,15 +226,21 @@ impl ResolvedGridKey {
         uppercase: bool,
         altgr: bool,
     ) -> (&str, Option<&str>) {
-        if altgr && self.has_altgr {
-            if (shift || (self.is_alphabetic && uppercase))
-                && let Some(ref s) = self.altgr_shift
-            {
-                return (s.as_str(), Some(self.normal.as_str()));
+        if altgr
+            && self.has_altgr
+            && let Some(ref a) = self.altgr
+        {
+            if let Some(ref s) = self.altgr_shift {
+                let use_altgr_shift = if crate::layout::is_case_pair(a, s) {
+                    uppercase
+                } else {
+                    shift
+                };
+                if use_altgr_shift {
+                    return (s.as_str(), Some(self.normal.as_str()));
+                }
             }
-            if let Some(ref a) = self.altgr {
-                return (a.as_str(), Some(self.normal.as_str()));
-            }
+            return (a.as_str(), Some(self.normal.as_str()));
         }
 
         if self.is_alphabetic {
@@ -1659,8 +1665,16 @@ impl PanelStore {
     /// Load all panels: built-in defaults (with user disk overrides merged by `id`) + custom user panels.
     #[must_use]
     pub fn load_all(&self, default_layout: &LayoutDefinition) -> Vec<PanelDefinition> {
+        self.load_all_with_overrides(default_layout).0
+    }
+
+    pub(crate) fn load_all_with_overrides(
+        &self,
+        default_layout: &LayoutDefinition,
+    ) -> (Vec<PanelDefinition>, HashSet<String>) {
         let mut by_id: HashMap<String, PanelDefinition> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
+        let mut overridden_builtins: HashSet<String> = HashSet::new();
 
         for panel in Self::builtin_panels(default_layout) {
             order.push(panel.id.clone());
@@ -1680,6 +1694,7 @@ impl PanelStore {
                     panel.sanitize();
                     if by_id.contains_key(&panel.id) {
                         panel.built_in = true;
+                        overridden_builtins.insert(panel.id.clone());
                         by_id.insert(panel.id.clone(), panel);
                     } else {
                         custom.push(panel);
@@ -1693,10 +1708,11 @@ impl PanelStore {
             }
         }
 
-        order
+        let panels = order
             .into_iter()
             .filter_map(|id| by_id.remove(&id))
-            .collect()
+            .collect();
+        (panels, overridden_builtins)
     }
 
     /// Save (create or overwrite) a panel JSON atomically.
@@ -1716,18 +1732,18 @@ impl PanelStore {
         clean.id = slug.clone();
         clean.sanitize();
 
-        fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{slug}.json"));
         let serialized = serde_json::to_string_pretty(&clean)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, &path)?;
+        crate::fs_util::atomic_write(&path, serialized.as_bytes())?;
         Ok(clean)
     }
 
     /// Delete a saved panel JSON override or custom panel from disk.
     pub fn delete(&self, id: &str) -> Result<(), PanelError> {
         let slug = PresetStore::sanitize_slug(id);
+        if slug.is_empty() {
+            return Err(PanelError::NotFound(id.to_owned()));
+        }
         let path = self.dir.join(format!("{slug}.json"));
         if path.exists() {
             fs::remove_file(path)?;
@@ -1741,6 +1757,9 @@ impl PanelStore {
     #[must_use]
     pub fn has_override(&self, id: &str) -> bool {
         let slug = PresetStore::sanitize_slug(id);
+        if slug.is_empty() {
+            return false;
+        }
         self.dir.join(format!("{slug}.json")).exists()
     }
 }
@@ -1833,5 +1852,119 @@ mod tests {
         store.delete("my-macros").expect("delete custom panel");
         assert_eq!(store.load_all(reg.get("en")).len(), 4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_panel_overrides_preserve_ids_without_duplicating() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_panels_builtin_override_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PanelStore::with_dir(&dir);
+        let reg = LayoutRegistry::new();
+
+        for mut panel in PanelStore::builtin_panels(reg.get("en")) {
+            let expected_id = panel.id.clone();
+            panel.name = format!("Custom {}", panel.name);
+            let saved = store.save(&panel).expect("save built-in override");
+            assert_eq!(
+                saved.id, expected_id,
+                "saving built-in panel must preserve its exact ID"
+            );
+            assert!(
+                store.has_override(&expected_id),
+                "has_override should be true for {expected_id}"
+            );
+        }
+
+        let loaded = store.load_all(reg.get("en"));
+        assert_eq!(
+            loaded.len(),
+            4,
+            "overriding built-in panels must not create duplicates"
+        );
+        for panel in &loaded {
+            assert!(panel.built_in);
+            assert!(
+                panel.name.starts_with("Custom "),
+                "expected overridden name for {}, got {}",
+                panel.id,
+                panel.name
+            );
+        }
+
+        for id in [
+            PANEL_STANDARD,
+            PANEL_COMPACT_TV,
+            PANEL_NUMPAD_NAV,
+            PANEL_SHORTCUTS_MEDIA,
+        ] {
+            store.delete(id).expect("delete built-in override");
+            assert!(!store.has_override(id));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capslock_only_applies_to_case_paired_keys_across_scripts() {
+        let reg = LayoutRegistry::new();
+        let resolve = |layout_code: &str, id: &str, kc: KeyCode| {
+            let layout = reg.get(layout_code);
+            let spec = layout_key(id, 0.0, 0.0, 1.0, 1.0, kc);
+            ResolvedGridKey::resolve(spec, layout)
+        };
+
+        // Arabic (caseless script): CapsLock must not emit shift glyph, Shift/Caps+Shift still do.
+        let ar_q = resolve("ar", "KEY_Q", KeyCode::Q);
+        assert_eq!(ar_q.display_labels(false, false, false).0, "ض");
+        assert_eq!(ar_q.display_labels(false, true, false).0, "ض");
+        assert_eq!(ar_q.display_labels(true, true, false).0, "َ");
+        assert_eq!(ar_q.display_labels(true, false, false).0, "َ");
+
+        // Hebrew (caseless script): CapsLock must not turn Hebrew letter into Latin shift glyph.
+        let he_e = resolve("he", "KEY_E", KeyCode::E);
+        assert_eq!(he_e.display_labels(false, false, false).0, "ק");
+        assert_eq!(he_e.display_labels(false, true, false).0, "ק");
+        assert_eq!(he_e.display_labels(true, true, false).0, "E");
+        assert_eq!(he_e.display_labels(true, false, false).0, "E");
+
+        // French 'ù' -> '%' (non-case-paired): CapsLock stays 'ù', Shift and Caps+Shift give '%'.
+        let fr_ugrave = resolve("fr", "KEY_APOSTROPHE", KeyCode::APOSTROPHE);
+        assert_eq!(fr_ugrave.display_labels(false, false, false).0, "ù");
+        assert_eq!(fr_ugrave.display_labels(false, true, false).0, "ù");
+        assert_eq!(fr_ugrave.display_labels(true, true, false).0, "%");
+        assert_eq!(fr_ugrave.display_labels(true, false, false).0, "%");
+
+        // French 'a'/'A', German 'ä'/'Ä', Ukrainian Cyrillic 'ф'/'Ф': CapsLock XOR Shift applies.
+        for (code, id, kc, lower, upper) in [
+            ("fr", "KEY_Q", KeyCode::Q, "a", "A"),
+            ("de", "KEY_APOSTROPHE", KeyCode::APOSTROPHE, "ä", "Ä"),
+            ("uk", "KEY_A", KeyCode::A, "ф", "Ф"),
+        ] {
+            let key = resolve(code, id, kc);
+            assert_eq!(key.display_labels(false, false, false).0, lower);
+            assert_eq!(key.display_labels(false, true, false).0, upper);
+            assert_eq!(key.display_labels(true, true, false).0, upper);
+            assert_eq!(key.display_labels(true, false, false).0, lower);
+        }
+
+        // Polish AltGr case pair ('ą'/'Ą'): CapsLock XOR Shift applies on AltGr too.
+        let pl_a = resolve("pl", "KEY_A", KeyCode::A);
+        assert_eq!(pl_a.display_labels(false, false, true).0, "ą");
+        assert_eq!(pl_a.display_labels(false, true, true).0, "Ą");
+        assert_eq!(pl_a.display_labels(true, true, true).0, "Ą");
+        assert_eq!(pl_a.display_labels(true, false, true).0, "ą");
+
+        // Live build_standard_panel() resolution must agree on French ù/%.
+        let fr_panel = build_standard_panel();
+        let fr_ugrave_grid = fr_panel
+            .keys
+            .into_iter()
+            .find(|k| k.id == "KEY_APOSTROPHE")
+            .expect("Standard panel must include KEY_APOSTROPHE");
+        let fr_ugrave_live = ResolvedGridKey::resolve(fr_ugrave_grid, reg.get("fr"));
+        assert_eq!(fr_ugrave_live.display_labels(false, true, false).0, "ù");
+        assert_eq!(fr_ugrave_live.display_labels(true, false, false).0, "%");
     }
 }

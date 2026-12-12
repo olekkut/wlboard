@@ -53,23 +53,44 @@ impl PresetStore {
     }
 
     /// Convert a display name into a safe, portable lowercase ASCII slug without path separators.
+    ///
+    /// Preserves underscores so built-in panel IDs (`compact_tv`, `numpad_nav`, `shortcuts_media`)
+    /// round-trip identically. Non-ASCII names receive a deterministic FNV-1a hex slug/suffix so
+    /// distinct Unicode names remain non-empty, stable, and filesystem-safe.
     #[must_use]
     pub fn sanitize_slug(name: &str) -> String {
-        let mut slug = String::with_capacity(name.len());
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+
+        let mut slug = String::with_capacity(trimmed.len());
         let mut prev_dash = false;
-        for ch in name.trim().chars() {
-            if ch.is_ascii_alphanumeric() {
+        let mut has_non_ascii = false;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
                 slug.push(ch.to_ascii_lowercase());
                 prev_dash = false;
-            } else if (ch.is_whitespace() || ch == '-' || ch == '_')
-                && !prev_dash
-                && !slug.is_empty()
-            {
+            } else if (ch.is_whitespace() || ch == '-') && !prev_dash && !slug.is_empty() {
                 slug.push('-');
                 prev_dash = true;
+            } else if !ch.is_ascii() {
+                has_non_ascii = true;
             }
         }
-        slug.trim_end_matches('-').to_owned()
+        let slug = slug.trim_end_matches('-');
+
+        if has_non_ascii {
+            let normalized = trimmed.to_lowercase();
+            let hash = fnv1a_64(normalized.as_bytes());
+            if slug.is_empty() {
+                format!("item-{hash:016x}")
+            } else {
+                format!("{slug}-{hash:016x}")
+            }
+        } else {
+            slug.to_owned()
+        }
     }
 
     fn path_for_name(&self, name: &str) -> Result<PathBuf, PresetError> {
@@ -112,7 +133,6 @@ impl PresetStore {
             return Err(PresetError::EmptyName);
         }
         let path = self.path_for_name(clean_name)?;
-        fs::create_dir_all(&self.dir)?;
 
         let mut clamped = appearance.clone();
         clamped.clamp();
@@ -121,9 +141,7 @@ impl PresetStore {
             appearance: clamped,
         };
         let serialized = serde_json::to_string_pretty(&preset)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, &path)?;
+        crate::fs_util::atomic_write(&path, serialized.as_bytes())?;
         Ok(preset)
     }
 
@@ -150,6 +168,17 @@ impl PresetStore {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,7 +190,7 @@ mod tests {
         assert_eq!(PresetStore::sanitize_slug("../../etc/passwd"), "etcpasswd");
         assert_eq!(
             PresetStore::sanitize_slug("  TV   High_Contrast! "),
-            "tv-high-contrast"
+            "tv-high_contrast"
         );
         assert_eq!(PresetStore::sanitize_slug("!!!"), "");
     }
@@ -193,6 +222,68 @@ mod tests {
         store.delete("Midnight Cyan").expect("delete preset");
         assert!(store.list().expect("empty after delete").is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_slug_preserves_underscores_and_hashes_non_ascii_deterministically() {
+        for builtin_id in ["standard", "compact_tv", "numpad_nav", "shortcuts_media"] {
+            assert_eq!(PresetStore::sanitize_slug(builtin_id), builtin_id);
+        }
+
+        let unicode_names = [
+            "Українська",
+            "日本語",
+            "العربية",
+            "🎹",
+            "🎨",
+            "Українська 2",
+            "Русский 2",
+        ];
+        let mut slugs = std::collections::HashSet::new();
+        for name in unicode_names {
+            let slug = PresetStore::sanitize_slug(name);
+            assert!(
+                !slug.is_empty(),
+                "non-ASCII name {name:?} must produce a non-empty slug"
+            );
+            assert!(
+                slug.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+                "slug {slug:?} for {name:?} must be filesystem-safe lowercase ASCII"
+            );
+            assert_eq!(
+                PresetStore::sanitize_slug(name),
+                slug,
+                "slug for {name:?} must be deterministic"
+            );
+            assert_eq!(
+                PresetStore::sanitize_slug(&slug),
+                slug,
+                "sanitize_slug must be idempotent for {slug:?}"
+            );
+            assert!(
+                slugs.insert(slug.clone()),
+                "distinct non-ASCII name {name:?} collided on slug {slug:?}"
+            );
+        }
+
+        // Round-trip two distinct non-ASCII presets in PresetStore without colliding.
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_presets_unicode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PresetStore::with_dir(&dir);
+        let app = AppearanceSettings::default();
+        store.save("Українська", &app).expect("save Ukrainian");
+        store.save("日本語", &app).expect("save Japanese");
+        assert_eq!(store.list().expect("list unicode presets").len(), 2);
+        assert_eq!(
+            store.load("Українська").expect("load Ukrainian").name,
+            "Українська"
+        );
+        assert_eq!(store.load("日本語").expect("load Japanese").name, "日本語");
         let _ = fs::remove_dir_all(&dir);
     }
 }

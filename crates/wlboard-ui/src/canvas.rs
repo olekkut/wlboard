@@ -346,6 +346,35 @@ impl UiRenderer {
         pixmap.draw_pixmap(x, y, icon_pm.as_ref(), &paint, Transform::identity(), None);
     }
 
+    /// Measure the single-line advance width (in logical coordinates) of `text`.
+    #[must_use]
+    pub fn measure_text_width(
+        &mut self,
+        text: &str,
+        font_size_logical: f32,
+        weight: u16,
+        scale: f32,
+    ) -> f32 {
+        if text.is_empty() || scale <= 0.0 {
+            return 0.0;
+        }
+        let font_px = (font_size_logical * scale).clamp(7.0, 128.0);
+        let line_height_px = (font_px * 1.24).ceil();
+        let resolved_weight = self.resolve_weight(weight);
+        let family = self
+            .ui_font_family
+            .as_deref()
+            .map_or(Family::SansSerif, Family::Name);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_height_px));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, Some(line_height_px));
+        let attrs = Attrs::new().family(family).weight(resolved_weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let width_px = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
+        width_px / scale
+    }
+
     /// Shape and draw crisp anti-aliased text (supports Latin, Polish, Cyrillic, Arabic BiDi/shaping)
     /// aligned inside `rect` in logical coordinates.
     #[allow(clippy::too_many_arguments)]
