@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use crate::ini::IniDocument;
 use crate::process::{CommandTimeoutError, run_command_status_with_timeout};
 
 const KBUILDSYCOCA_TIMEOUT: Duration = Duration::from_secs(5);
@@ -359,70 +360,17 @@ fn non_wlboard_input_method_line(trimmed_line: &str) -> Option<&str> {
 /// is the trimmed `InputMethod*=` line previously present in `[Wayland]`, if any.
 #[must_use]
 pub fn apply_kwin_input_method(content: &str, desktop_path: &str) -> (String, Option<String>) {
-    let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
-    let mut in_wayland = false;
-    let mut found_section = false;
-    let mut found_im = false;
-    let mut found_vk_enabled = false;
-    let mut existing_im_line: Option<String> = None;
-    let mut section_start_idx = 0;
-    let mut section_end_idx = lines.len();
-
-    for (idx, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_wayland {
-                section_end_idx = idx;
-                in_wayland = false;
-            }
-            if trimmed == "[Wayland]" {
-                in_wayland = true;
-                found_section = true;
-                section_start_idx = idx;
-            }
-            continue;
-        }
-        if !in_wayland || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if is_input_method_key(trimmed) {
-            if existing_im_line.is_none() {
-                existing_im_line = Some(trimmed.to_owned());
-            }
-            *line = format!("InputMethod[$e]={desktop_path}");
-            found_im = true;
-        } else if trimmed.starts_with("VirtualKeyboardEnabled=") {
-            *line = "VirtualKeyboardEnabled=true".to_owned();
-            found_vk_enabled = true;
-        }
-    }
-
-    if !found_section {
-        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
-            lines.push(String::new());
-        }
-        lines.push("[Wayland]".to_owned());
-        lines.push(format!("InputMethod[$e]={desktop_path}"));
-        lines.push("VirtualKeyboardEnabled=true".to_owned());
-    } else {
-        while section_end_idx > section_start_idx + 1
-            && lines[section_end_idx - 1].trim().is_empty()
-        {
-            section_end_idx -= 1;
-        }
-        let mut insert_pos = section_end_idx;
-        if !found_im {
-            lines.insert(insert_pos, format!("InputMethod[$e]={desktop_path}"));
-            insert_pos += 1;
-        }
-        if !found_vk_enabled {
-            lines.insert(insert_pos, "VirtualKeyboardEnabled=true".to_owned());
-        }
-    }
-
-    let mut out = lines.join("\n");
-    out.push('\n');
-    (out, existing_im_line)
+    let mut doc = IniDocument::parse(content);
+    let existing_im_line = doc
+        .get_matching_line("Wayland", is_input_method_key)
+        .map(ToOwned::to_owned);
+    doc.set_or_replace_matching(
+        "Wayland",
+        is_input_method_key,
+        &format!("InputMethod[$e]={desktop_path}"),
+    );
+    doc.set("Wayland", "VirtualKeyboardEnabled", "true");
+    (doc.to_string_with_trailing_newline(), existing_im_line)
 }
 
 /// Pure INI transformation removing `wlboard-im.desktop` from `[Wayland]` inside `kwinrc`
@@ -431,35 +379,10 @@ pub fn apply_kwin_input_method(content: &str, desktop_path: &str) -> (String, Op
 pub fn restore_kwin_input_method(content: &str, previous_input_method: Option<&str>) -> String {
     let restore_line =
         previous_input_method.and_then(|raw| non_wlboard_input_method_line(raw.trim()));
-    let mut out_lines = Vec::new();
-    let mut in_wayland = false;
-    let mut restored_once = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_wayland = trimmed == "[Wayland]";
-            out_lines.push(line.to_owned());
-            continue;
-        }
-        if in_wayland {
-            if is_wlboard_input_method_line(trimmed) {
-                if !restored_once && let Some(prev) = restore_line {
-                    out_lines.push(prev.to_owned());
-                    restored_once = true;
-                }
-                continue;
-            }
-            if trimmed == "VirtualKeyboardEnabled=true" {
-                continue;
-            }
-        }
-        out_lines.push(line.to_owned());
-    }
-
-    let mut out = out_lines.join("\n");
-    out.push('\n');
-    out
+    let mut doc = IniDocument::parse(content);
+    doc.replace_or_remove_matching("Wayland", is_wlboard_input_method_line, restore_line);
+    doc.remove_matching("Wayland", |line| line == "VirtualKeyboardEnabled=true");
+    doc.to_string_with_trailing_newline()
 }
 
 /// Safely update `[Wayland]` inside `kwinrc`, setting `InputMethod[$e]` and

@@ -10,6 +10,8 @@ use tracing::{debug, info, warn};
 use wlboard_core::LayoutRegistry;
 use zbus::{Connection, proxy};
 
+use crate::ini::IniDocument;
+
 /// D-Bus proxy for KDE Plasma's `org.kde.keyboard` layout daemon.
 #[proxy(
     interface = "org.kde.KeyboardLayouts",
@@ -239,46 +241,9 @@ pub fn update_kxkbrc_content(
         return (content.to_owned(), false);
     }
 
-    let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
-    let mut in_layout = false;
-    let mut found_section = false;
-    let mut layout_list_idx: Option<usize> = None;
-    let mut variant_list_idx: Option<usize> = None;
-    let mut display_names_idx: Option<usize> = None;
-    let mut use_idx: Option<usize> = None;
-    let mut section_start_idx = 0;
-    let mut section_end_idx = lines.len();
-
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_layout {
-                section_end_idx = idx;
-                in_layout = false;
-            }
-            if trimmed == "[Layout]" {
-                in_layout = true;
-                found_section = true;
-                section_start_idx = idx;
-            }
-            continue;
-        }
-        if !in_layout || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if trimmed.starts_with("LayoutList=") && layout_list_idx.is_none() {
-            layout_list_idx = Some(idx);
-        } else if trimmed.starts_with("VariantList=") && variant_list_idx.is_none() {
-            variant_list_idx = Some(idx);
-        } else if trimmed.starts_with("DisplayNames=") && display_names_idx.is_none() {
-            display_names_idx = Some(idx);
-        } else if trimmed.starts_with("Use=") && use_idx.is_none() {
-            use_idx = Some(idx);
-        }
-    }
-
-    let mut items: Vec<String> = layout_list_idx
-        .and_then(|idx| lines[idx].trim().strip_prefix("LayoutList="))
+    let mut doc = IniDocument::parse(content);
+    let mut items: Vec<String> = doc
+        .get("Layout", "LayoutList")
         .map(|rest| {
             rest.split(',')
                 .map(str::trim)
@@ -310,65 +275,24 @@ pub fn update_kxkbrc_content(
     }
 
     let mut changed = false;
+    if list_changed || doc.get("Layout", "LayoutList").is_none() {
+        changed |= doc.set("Layout", "LayoutList", &items.join(","));
+    }
+    changed |= doc.set("Layout", "Use", "true");
+
     let target_len = items.len();
-
-    if !found_section {
-        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
-            lines.push(String::new());
-        }
-        lines.push("[Layout]".to_owned());
-        lines.push(format!("LayoutList={}", items.join(",")));
-        lines.push("Use=true".to_owned());
-        changed = true;
-    } else {
-        while section_end_idx > section_start_idx + 1
-            && lines[section_end_idx - 1].trim().is_empty()
+    for key in ["VariantList", "DisplayNames"] {
+        if let Some(rest) = doc.get("Layout", key).map(ToOwned::to_owned)
+            && let Some(padded) = pad_csv_slots(&rest, target_len)
         {
-            section_end_idx -= 1;
-        }
-
-        if let Some(idx) = layout_list_idx {
-            if list_changed {
-                lines[idx] = format!("LayoutList={}", items.join(","));
-                changed = true;
-            }
-        } else {
-            lines.insert(section_end_idx, format!("LayoutList={}", items.join(",")));
-            section_end_idx += 1;
-            changed = true;
-        }
-
-        if let Some(idx) = use_idx {
-            if lines[idx].trim() != "Use=true" {
-                lines[idx] = "Use=true".to_owned();
-                changed = true;
-            }
-        } else {
-            lines.insert(section_end_idx, "Use=true".to_owned());
-            changed = true;
-        }
-
-        for (prefix, maybe_idx) in [
-            ("VariantList=", variant_list_idx),
-            ("DisplayNames=", display_names_idx),
-        ] {
-            if let Some(idx) = maybe_idx
-                && let Some(rest) = lines[idx].trim().strip_prefix(prefix)
-                && let Some(padded) = pad_csv_slots(rest, target_len)
-            {
-                lines[idx] = format!("{prefix}{padded}");
-                changed = true;
-            }
+            changed |= doc.set("Layout", key, &padded);
         }
     }
 
     if !changed {
         return (content.to_owned(), false);
     }
-
-    let mut out = lines.join("\n");
-    out.push('\n');
-    (out, true)
+    (doc.to_string_with_trailing_newline(), true)
 }
 
 fn pad_csv_slots(rest: &str, target_len: usize) -> Option<String> {

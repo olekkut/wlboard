@@ -5,6 +5,7 @@
 //! - Single-instance IPC service (`io.github.olekkut.wlboard`)
 
 pub mod dev;
+pub mod ini;
 pub mod input;
 pub mod ipc;
 pub mod kde_setup;
