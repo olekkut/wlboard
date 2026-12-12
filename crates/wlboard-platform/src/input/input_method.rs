@@ -80,7 +80,7 @@ impl ImKeyTracker {
         let mut idx = 0;
         while idx < self.held.len() {
             let (code, keysym, modifiers, since) = self.held[idx];
-            if !active_held.contains(&code) && now.duration_since(since) >= timeout {
+            if crate::input::is_key_stale(code, since, active_held, now, timeout) {
                 self.held.remove(idx);
                 released.push(ImKeysymEvent {
                     keysym,

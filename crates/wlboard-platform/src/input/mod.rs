@@ -9,6 +9,7 @@ pub mod uinput;
 pub mod wayland_vk;
 pub mod xkb_keymap;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -30,6 +31,89 @@ pub use wayland_vk::WaylandVirtualKeyboardBackend;
 
 /// Orphaned held keys without an active contact or modifier lock are forcefully released after 250 ms.
 pub const STUCK_KEY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Shared staleness predicate: true when `code` is not accounted for in `active_held` and has
+/// been held for at least `timeout`.
+pub(crate) fn is_key_stale(
+    code: KeyCode,
+    since: Instant,
+    active_held: &[KeyCode],
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    !active_held.contains(&code) && now.saturating_duration_since(since) >= timeout
+}
+
+/// Shared held-key timestamp tracker and stuck-key watchdog helper used by evdev-style
+/// input backends (`uinput`, Wayland virtual keyboard, and test mocks).
+#[derive(Debug, Default)]
+pub struct HeldKeyWatchdog {
+    pressed: HashMap<KeyCode, Instant>,
+}
+
+impl HeldKeyWatchdog {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_press(&mut self, code: KeyCode, at: Instant) {
+        self.pressed.insert(code, at);
+    }
+
+    pub fn record_release(&mut self, code: KeyCode) {
+        self.pressed.remove(&code);
+    }
+
+    #[must_use]
+    pub fn has_held(&self) -> bool {
+        !self.pressed.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_unaccounted(&self, active_held: &[KeyCode]) -> bool {
+        self.pressed.keys().any(|kc| !active_held.contains(kc))
+    }
+
+    #[must_use]
+    pub fn all_held(&self) -> Vec<KeyCode> {
+        self.pressed.keys().copied().collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.pressed.clear();
+    }
+
+    #[must_use]
+    pub fn stale_keys(&self, active_held: &[KeyCode], now: Instant) -> Vec<KeyCode> {
+        self.pressed
+            .iter()
+            .filter(|(kc, since)| is_key_stale(**kc, **since, active_held, now, STUCK_KEY_TIMEOUT))
+            .map(|(kc, _)| *kc)
+            .collect()
+    }
+
+    /// Release every tracked key not in `active_held` whose hold duration reached
+    /// [`STUCK_KEY_TIMEOUT`], removing each key once `release_fn` succeeds.
+    pub fn release_stale<F>(
+        &mut self,
+        active_held: &[KeyCode],
+        now: Instant,
+        mut release_fn: F,
+    ) -> Result<usize, InputError>
+    where
+        F: FnMut(KeyCode) -> Result<(), InputError>,
+    {
+        let stale = self.stale_keys(active_held, now);
+        let mut released = 0;
+        for kc in stale {
+            release_fn(kc)?;
+            self.pressed.remove(&kc);
+            released += 1;
+        }
+        Ok(released)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum InputError {
@@ -403,12 +487,10 @@ fn emit_key_stroke<B: InputBackend + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
 
     struct MockBackend {
-        pressed: HashMap<KeyCode, Instant>,
+        pressed: HeldKeyWatchdog,
         events: Vec<(KeyCode, bool)>,
         keymap: Option<ActiveKeymap>,
     }
@@ -416,7 +498,7 @@ mod tests {
     impl MockBackend {
         fn new() -> Self {
             Self {
-                pressed: HashMap::new(),
+                pressed: HeldKeyWatchdog::new(),
                 events: Vec::new(),
                 keymap: None,
             }
@@ -430,13 +512,13 @@ mod tests {
 
         fn press_key(&mut self, code: KeyCode) -> Result<(), InputError> {
             self.pressed
-                .insert(code, Instant::now() - Duration::from_millis(300));
+                .record_press(code, Instant::now() - Duration::from_millis(300));
             self.events.push((code, true));
             Ok(())
         }
 
         fn release_key(&mut self, code: KeyCode) -> Result<(), InputError> {
-            self.pressed.remove(&code);
+            self.pressed.record_release(code);
             self.events.push((code, false));
             Ok(())
         }
@@ -459,25 +541,127 @@ mod tests {
             Ok(())
         }
 
+        fn has_held_keys(&self) -> bool {
+            self.pressed.has_held()
+        }
+
+        fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
+            self.pressed.has_unaccounted(active_held)
+        }
+
         fn watchdog_tick(
             &mut self,
             active_held: &[KeyCode],
             now: Instant,
         ) -> Result<usize, InputError> {
-            let stale: Vec<KeyCode> = self
-                .pressed
-                .iter()
-                .filter(|(kc, since)| {
-                    !active_held.contains(kc) && now.duration_since(**since) >= STUCK_KEY_TIMEOUT
-                })
-                .map(|(kc, _)| *kc)
-                .collect();
-            let count = stale.len();
-            for kc in stale {
-                self.release_key(kc)?;
-            }
-            Ok(count)
+            let Self {
+                pressed, events, ..
+            } = self;
+            pressed.release_stale(active_held, now, |kc| {
+                events.push((kc, false));
+                Ok(())
+            })
         }
+    }
+
+    #[test]
+    fn held_key_watchdog_ignores_fresh_keys_and_releases_stale_unheld_keys() {
+        let t0 = Instant::now();
+        let mut watchdog = HeldKeyWatchdog::new();
+        watchdog.record_press(KeyCode::A, t0);
+        watchdog.record_press(KeyCode::B, t0 + Duration::from_millis(200));
+
+        // Before STUCK_KEY_TIMEOUT (250ms), nothing is released.
+        let mut released = Vec::new();
+        let count = watchdog
+            .release_stale(&[], t0 + Duration::from_millis(249), |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("fresh tick");
+        assert_eq!(count, 0);
+        assert!(released.is_empty());
+        assert!(watchdog.has_held());
+
+        // At exactly 250ms, A expires while B (50ms old) stays held.
+        let count = watchdog
+            .release_stale(&[], t0 + STUCK_KEY_TIMEOUT, |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("boundary tick");
+        assert_eq!(count, 1);
+        assert_eq!(released, vec![KeyCode::A]);
+        assert!(watchdog.has_held());
+
+        // Repeating the tick immediately releases nothing further.
+        let repeat = watchdog
+            .release_stale(&[], t0 + STUCK_KEY_TIMEOUT, |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("repeat tick");
+        assert_eq!(repeat, 0);
+
+        // Once B reaches 250ms, B is released and tracker becomes empty.
+        let count = watchdog
+            .release_stale(&[], t0 + Duration::from_millis(450), |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("second key expiry");
+        assert_eq!(count, 1);
+        assert_eq!(released, vec![KeyCode::A, KeyCode::B]);
+        assert!(!watchdog.has_held());
+    }
+
+    #[test]
+    fn held_key_watchdog_preserves_active_held_and_retains_key_on_error() {
+        let t0 = Instant::now();
+        let mut watchdog = HeldKeyWatchdog::new();
+        watchdog.record_press(KeyCode::LEFTSHIFT, t0);
+        watchdog.record_press(KeyCode::A, t0);
+
+        assert!(watchdog.has_unaccounted(&[KeyCode::LEFTSHIFT]));
+        assert!(!watchdog.has_unaccounted(&[KeyCode::LEFTSHIFT, KeyCode::A]));
+
+        // Non-monotonic timestamp before press does not panic or release.
+        let early = watchdog
+            .release_stale(&[], t0 - Duration::from_millis(10), |_| Ok(()))
+            .expect("early tick");
+        assert_eq!(early, 0);
+
+        // Active-held Shift is preserved even well past timeout; orphaned A is released.
+        let mut released = Vec::new();
+        let count = watchdog
+            .release_stale(&[KeyCode::LEFTSHIFT], t0 + Duration::from_secs(5), |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("tick preserving shift");
+        assert_eq!(count, 1);
+        assert_eq!(released, vec![KeyCode::A]);
+        assert!(watchdog.has_held());
+        assert!(!watchdog.has_unaccounted(&[KeyCode::LEFTSHIFT]));
+
+        // If release_fn returns an error, the key remains tracked for a later retry.
+        watchdog.record_press(KeyCode::C, t0);
+        let err =
+            watchdog.release_stale(&[KeyCode::LEFTSHIFT], t0 + Duration::from_secs(5), |_| {
+                Err(InputError::Io(std::io::Error::other("injected failure")))
+            });
+        assert!(err.is_err());
+        assert!(watchdog.has_unaccounted(&[KeyCode::LEFTSHIFT]));
+
+        let retry = watchdog
+            .release_stale(&[KeyCode::LEFTSHIFT], t0 + Duration::from_secs(5), |kc| {
+                released.push(kc);
+                Ok(())
+            })
+            .expect("retry tick");
+        assert_eq!(retry, 1);
+        assert_eq!(released, vec![KeyCode::A, KeyCode::C]);
+        assert!(!watchdog.has_unaccounted(&[KeyCode::LEFTSHIFT]));
     }
 
     #[test]

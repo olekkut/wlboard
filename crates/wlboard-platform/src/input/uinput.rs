@@ -1,6 +1,5 @@
 //! Pure-Rust Linux `/dev/uinput` backend with 250 ms stuck-key watchdog and release-all safety.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use evdev::uinput::VirtualDevice;
@@ -9,11 +8,11 @@ use tracing::{debug, warn};
 use wlboard_core::{KeyCode, LayoutDefinition};
 
 use crate::input::keymap::ActiveKeymap;
-use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT};
+use crate::input::{HeldKeyWatchdog, InputBackend, InputError};
 
 pub struct UInputBackend {
     device: VirtualDevice,
-    pressed: HashMap<KeyCode, Instant>,
+    pressed: HeldKeyWatchdog,
     system_keymap: Option<ActiveKeymap>,
     layout_keymap: Option<ActiveKeymap>,
 }
@@ -32,16 +31,24 @@ impl UInputBackend {
 
         Ok(Self {
             device,
-            pressed: HashMap::new(),
+            pressed: HeldKeyWatchdog::new(),
             system_keymap: None,
             layout_keymap: None,
         })
     }
 
-    fn emit_key(&mut self, code: KeyCode, value: i32) -> Result<(), InputError> {
+    fn emit_key_on(
+        device: &mut VirtualDevice,
+        code: KeyCode,
+        value: i32,
+    ) -> Result<(), InputError> {
         let event = InputEvent::new(EventType::KEY.0, code.raw(), value);
-        self.device.emit(&[event])?;
+        device.emit(&[event])?;
         Ok(())
+    }
+
+    fn emit_key(&mut self, code: KeyCode, value: i32) -> Result<(), InputError> {
+        Self::emit_key_on(&mut self.device, code, value)
     }
 }
 
@@ -52,13 +59,13 @@ impl InputBackend for UInputBackend {
 
     fn press_key(&mut self, code: KeyCode) -> Result<(), InputError> {
         self.emit_key(code, 1)?;
-        self.pressed.insert(code, Instant::now());
+        self.pressed.record_press(code, Instant::now());
         Ok(())
     }
 
     fn release_key(&mut self, code: KeyCode) -> Result<(), InputError> {
         self.emit_key(code, 0)?;
-        self.pressed.remove(&code);
+        self.pressed.record_release(code);
         Ok(())
     }
 
@@ -81,8 +88,7 @@ impl InputBackend for UInputBackend {
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {
-        let keys: Vec<KeyCode> = self.pressed.keys().copied().collect();
-        for kc in keys {
+        for kc in self.pressed.all_held() {
             if let Err(err) = self.emit_key(kc, 0) {
                 warn!("failed releasing key {:?} on uinput: {err}", kc);
             }
@@ -92,11 +98,11 @@ impl InputBackend for UInputBackend {
     }
 
     fn has_held_keys(&self) -> bool {
-        !self.pressed.is_empty()
+        self.pressed.has_held()
     }
 
     fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
-        self.pressed.keys().any(|kc| !active_held.contains(kc))
+        self.pressed.has_unaccounted(active_held)
     }
 
     fn watchdog_tick(
@@ -104,20 +110,13 @@ impl InputBackend for UInputBackend {
         active_held: &[KeyCode],
         now: Instant,
     ) -> Result<usize, InputError> {
-        let stale: Vec<KeyCode> = self
-            .pressed
-            .iter()
-            .filter(|(kc, since)| {
-                !active_held.contains(kc) && now.duration_since(**since) >= STUCK_KEY_TIMEOUT
-            })
-            .map(|(kc, _)| *kc)
-            .collect();
-        let count = stale.len();
-        for kc in stale {
+        let Self {
+            device, pressed, ..
+        } = self;
+        pressed.release_stale(active_held, now, |kc| {
             debug!("uinput watchdog releasing orphaned key {:?}", kc);
-            self.release_key(kc)?;
-        }
-        Ok(count)
+            Self::emit_key_on(device, kc, 0)
+        })
     }
 }
 

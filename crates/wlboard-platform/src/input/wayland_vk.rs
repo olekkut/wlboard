@@ -1,6 +1,5 @@
 //! Native Wayland `zwp_virtual_keyboard_v1` input backend (Hyprland, Sway, wlroots compositors).
 
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
@@ -12,12 +11,12 @@ use wlboard_core::{KeyCode, LayoutDefinition};
 
 use crate::input::keymap::ActiveKeymap;
 use crate::input::xkb_keymap::build_xkb_keymap;
-use crate::input::{InputBackend, InputError, STUCK_KEY_TIMEOUT, type_text_with_keymap};
+use crate::input::{HeldKeyWatchdog, InputBackend, InputError, type_text_with_keymap};
 
 pub struct WaylandVirtualKeyboardBackend {
     vk: ZwpVirtualKeyboardV1,
     started_at: Instant,
-    pressed: HashMap<KeyCode, Instant>,
+    pressed: HeldKeyWatchdog,
     depressed: u32,
     locked: u32,
     active_layout: String,
@@ -33,7 +32,7 @@ impl WaylandVirtualKeyboardBackend {
         let mut backend = Self {
             vk,
             started_at: Instant::now(),
-            pressed: HashMap::new(),
+            pressed: HeldKeyWatchdog::new(),
             depressed: 0,
             locked: 0,
             active_layout: String::new(),
@@ -77,14 +76,14 @@ impl InputBackend for WaylandVirtualKeyboardBackend {
     fn press_key(&mut self, code: KeyCode) -> Result<(), InputError> {
         let ts = self.timestamp_ms();
         self.vk.key(ts, u32::from(code.raw()), 1);
-        self.pressed.insert(code, Instant::now());
+        self.pressed.record_press(code, Instant::now());
         Ok(())
     }
 
     fn release_key(&mut self, code: KeyCode) -> Result<(), InputError> {
         let ts = self.timestamp_ms();
         self.vk.key(ts, u32::from(code.raw()), 0);
-        self.pressed.remove(&code);
+        self.pressed.record_release(code);
         Ok(())
     }
 
@@ -128,8 +127,7 @@ impl InputBackend for WaylandVirtualKeyboardBackend {
 
     fn release_all(&mut self) -> Result<(), InputError> {
         let ts = self.timestamp_ms();
-        let keys: Vec<KeyCode> = self.pressed.keys().copied().collect();
-        for code in keys {
+        for code in self.pressed.all_held() {
             self.vk.key(ts, u32::from(code.raw()), 0);
         }
         self.pressed.clear();
@@ -142,11 +140,11 @@ impl InputBackend for WaylandVirtualKeyboardBackend {
     }
 
     fn has_held_keys(&self) -> bool {
-        !self.pressed.is_empty()
+        self.pressed.has_held()
     }
 
     fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
-        self.pressed.keys().any(|kc| !active_held.contains(kc))
+        self.pressed.has_unaccounted(active_held)
     }
 
     fn watchdog_tick(
@@ -154,19 +152,12 @@ impl InputBackend for WaylandVirtualKeyboardBackend {
         active_held: &[KeyCode],
         now: Instant,
     ) -> Result<usize, InputError> {
-        let stale: Vec<KeyCode> = self
-            .pressed
-            .iter()
-            .filter(|(kc, since)| {
-                !active_held.contains(kc) && now.duration_since(**since) >= STUCK_KEY_TIMEOUT
-            })
-            .map(|(kc, _)| *kc)
-            .collect();
-        let count = stale.len();
-        for kc in stale {
-            self.release_key(kc)?;
-        }
-        Ok(count)
+        let ts = self.timestamp_ms();
+        let Self { vk, pressed, .. } = self;
+        pressed.release_stale(active_held, now, |kc| {
+            vk.key(ts, u32::from(kc.raw()), 0);
+            Ok(())
+        })
     }
 }
 
