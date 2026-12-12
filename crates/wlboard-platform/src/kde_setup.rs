@@ -19,6 +19,7 @@ const KBUILDSYCOCA_TIMEOUT: Duration = Duration::from_secs(5);
 const DBUS_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const IM_DESKTOP_PATH: &str = "/usr/share/applications/io.github.olekkut.wlboard-im.desktop";
+const PREVIOUS_IM_BACKUP_FILENAME: &str = "previous-kwin-input-method";
 const ENV_CONF_FILENAME: &str = "70-wlboard-kwin.conf";
 const SDDM_CONF_PATH: &str = "/etc/sddm.conf.d/70-wlboard.conf";
 const INSTALLED_SDDM_SCRIPT_PATHS: &[&str] = &["/usr/share/wlboard/scripts/setup-sddm.sh"];
@@ -316,20 +317,55 @@ pub fn open_directory_in_file_manager(dir: &Path) -> Result<String, String> {
     Ok(format!("Opened {}", dir.display()))
 }
 
-/// Safely update `[Wayland]` inside `kwinrc`, setting `InputMethod[$e]` and
-/// `VirtualKeyboardEnabled=true` while preserving all other sections and keys.
-pub fn set_kwin_input_method_in_file(path: &Path, desktop_path: &str) -> std::io::Result<()> {
-    let content = if path.exists() {
-        fs::read_to_string(path)?
-    } else {
-        String::new()
+fn backup_path_for_kwinrc(kwinrc_path: &Path) -> PathBuf {
+    let base = match kwinrc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     };
+    base.join("wlboard").join(PREVIOUS_IM_BACKUP_FILENAME)
+}
 
+fn is_input_method_key(trimmed_line: &str) -> bool {
+    let Some((key, _)) = trimmed_line.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    key == "InputMethod" || (key.starts_with("InputMethod[") && key.ends_with(']'))
+}
+
+fn is_wlboard_input_method_line(trimmed_line: &str) -> bool {
+    is_input_method_key(trimmed_line)
+        && trimmed_line
+            .split_once('=')
+            .is_some_and(|(_, val)| val.contains("wlboard-im.desktop"))
+}
+
+fn non_wlboard_input_method_line(trimmed_line: &str) -> Option<&str> {
+    let (_, val) = trimmed_line.split_once('=')?;
+    if !is_input_method_key(trimmed_line) {
+        return None;
+    }
+    let val = val.trim();
+    if val.is_empty() || val.contains("wlboard-im.desktop") {
+        return None;
+    }
+    Some(trimmed_line)
+}
+
+/// Pure INI transformation updating `[Wayland]` inside `kwinrc` to use `desktop_path` and
+/// `VirtualKeyboardEnabled=true` while preserving all other sections and keys.
+///
+/// Returns `(updated_content, existing_input_method_line)` where `existing_input_method_line`
+/// is the trimmed `InputMethod*=` line previously present in `[Wayland]`, if any.
+#[must_use]
+pub fn apply_kwin_input_method(content: &str, desktop_path: &str) -> (String, Option<String>) {
     let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
     let mut in_wayland = false;
     let mut found_section = false;
     let mut found_im = false;
     let mut found_vk_enabled = false;
+    let mut existing_im_line: Option<String> = None;
+    let mut section_start_idx = 0;
     let mut section_end_idx = lines.len();
 
     for (idx, line) in lines.iter_mut().enumerate() {
@@ -342,13 +378,17 @@ pub fn set_kwin_input_method_in_file(path: &Path, desktop_path: &str) -> std::io
             if trimmed == "[Wayland]" {
                 in_wayland = true;
                 found_section = true;
+                section_start_idx = idx;
             }
             continue;
         }
-        if !in_wayland {
+        if !in_wayland || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with("InputMethod") {
+        if is_input_method_key(trimmed) {
+            if existing_im_line.is_none() {
+                existing_im_line = Some(trimmed.to_owned());
+            }
             *line = format!("InputMethod[$e]={desktop_path}");
             found_im = true;
         } else if trimmed.starts_with("VirtualKeyboardEnabled=") {
@@ -365,6 +405,11 @@ pub fn set_kwin_input_method_in_file(path: &Path, desktop_path: &str) -> std::io
         lines.push(format!("InputMethod[$e]={desktop_path}"));
         lines.push("VirtualKeyboardEnabled=true".to_owned());
     } else {
+        while section_end_idx > section_start_idx + 1
+            && lines[section_end_idx - 1].trim().is_empty()
+        {
+            section_end_idx -= 1;
+        }
         let mut insert_pos = section_end_idx;
         if !found_im {
             lines.insert(insert_pos, format!("InputMethod[$e]={desktop_path}"));
@@ -375,26 +420,20 @@ pub fn set_kwin_input_method_in_file(path: &Path, desktop_path: &str) -> std::io
         }
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut out = lines.join("\n");
     out.push('\n');
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    (out, existing_im_line)
 }
 
-/// Safely remove `wlboard-im.desktop` from `[Wayland]` inside `kwinrc` while preserving
-/// every other KWin section and setting.
-pub fn remove_kwin_input_method_in_file(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let content = fs::read_to_string(path)?;
+/// Pure INI transformation removing `wlboard-im.desktop` from `[Wayland]` inside `kwinrc`
+/// and restoring any saved non-wlboard `previous_input_method` line in its place.
+#[must_use]
+pub fn restore_kwin_input_method(content: &str, previous_input_method: Option<&str>) -> String {
+    let restore_line =
+        previous_input_method.and_then(|raw| non_wlboard_input_method_line(raw.trim()));
     let mut out_lines = Vec::new();
     let mut in_wayland = false;
+    let mut restored_once = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -403,20 +442,87 @@ pub fn remove_kwin_input_method_in_file(path: &Path) -> std::io::Result<()> {
             out_lines.push(line.to_owned());
             continue;
         }
-        if in_wayland
-            && ((trimmed.starts_with("InputMethod") && trimmed.contains("wlboard-im.desktop"))
-                || trimmed == "VirtualKeyboardEnabled=true")
-        {
-            continue;
+        if in_wayland {
+            if is_wlboard_input_method_line(trimmed) {
+                if !restored_once && let Some(prev) = restore_line {
+                    out_lines.push(prev.to_owned());
+                    restored_once = true;
+                }
+                continue;
+            }
+            if trimmed == "VirtualKeyboardEnabled=true" {
+                continue;
+            }
         }
         out_lines.push(line.to_owned());
     }
 
     let mut out = out_lines.join("\n");
     out.push('\n');
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, path)?;
+    out
+}
+
+/// Safely update `[Wayland]` inside `kwinrc`, setting `InputMethod[$e]` and
+/// `VirtualKeyboardEnabled=true` while preserving all other sections and keys.
+///
+/// Saves any prior non-wlboard `InputMethod` entry in a companion backup file so disabling
+/// restores it cleanly. Re-enabling while `wlboard` is already active preserves that backup.
+pub fn set_kwin_input_method_in_file(path: &Path, desktop_path: &str) -> std::io::Result<()> {
+    let backup = backup_path_for_kwinrc(path);
+    set_kwin_input_method_with_backup(path, &backup, desktop_path)
+}
+
+fn set_kwin_input_method_with_backup(
+    path: &Path,
+    backup_path: &Path,
+    desktop_path: &str,
+) -> std::io::Result<()> {
+    let content = if path.exists() {
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+
+    let (out, existing_im) = apply_kwin_input_method(&content, desktop_path);
+
+    match existing_im.as_deref() {
+        Some(line) if is_wlboard_input_method_line(line) => {
+            // Already enabled with wlboard: keep any saved previous InputMethod intact.
+        }
+        Some(line) => {
+            if let Some(prev) = non_wlboard_input_method_line(line) {
+                let mut payload = prev.to_owned();
+                payload.push('\n');
+                wlboard_core::atomic_write(backup_path, payload.as_bytes())?;
+            } else {
+                let _ = fs::remove_file(backup_path);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(backup_path);
+        }
+    }
+
+    wlboard_core::atomic_write(path, out.as_bytes())
+}
+
+/// Safely remove `wlboard-im.desktop` from `[Wayland]` inside `kwinrc` while restoring any
+/// previously saved non-wlboard `InputMethod` and preserving every other KWin section and setting.
+pub fn remove_kwin_input_method_in_file(path: &Path) -> std::io::Result<()> {
+    let backup = backup_path_for_kwinrc(path);
+    remove_kwin_input_method_with_backup(path, &backup)
+}
+
+fn remove_kwin_input_method_with_backup(path: &Path, backup_path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        let _ = fs::remove_file(backup_path);
+        return Ok(());
+    }
+    let content = fs::read_to_string(path)?;
+    let previous = fs::read_to_string(backup_path).ok();
+    let out = restore_kwin_input_method(&content, previous.as_deref());
+    wlboard_core::atomic_write(path, out.as_bytes())?;
+    let _ = fs::remove_file(backup_path);
     Ok(())
 }
 
@@ -547,6 +653,82 @@ mod tests {
         assert!(cleaned.contains("FocusPolicy=ClickToFocus"));
         assert!(!cleaned.contains("wlboard-im.desktop"));
         assert!(!cleaned.contains("VirtualKeyboardEnabled=true"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kwinrc_saves_and_restores_previous_input_method_without_clobbering_on_reenable() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_kwinrc_restore_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("kwinrc");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            &path,
+            "[Compositing]\nLatencyPolicy=Low\n\n[Wayland]\nEnablePrimarySelection=true\nInputMethod=/usr/share/applications/org.kde.maliit.desktop\n",
+        )
+        .expect("write initial kwinrc");
+
+        set_kwin_input_method_in_file(&path, IM_DESKTOP_PATH).expect("first enable");
+        let after_first = fs::read_to_string(&path).expect("read after first enable");
+        assert!(after_first.contains(&format!("InputMethod[$e]={IM_DESKTOP_PATH}")));
+        assert!(!after_first.contains("org.kde.maliit.desktop"));
+
+        // Re-enabling while wlboard is already active must NOT clobber the saved maliit backup.
+        set_kwin_input_method_in_file(&path, IM_DESKTOP_PATH).expect("second enable");
+        let after_second = fs::read_to_string(&path).expect("read after second enable");
+        assert!(after_second.contains(&format!("InputMethod[$e]={IM_DESKTOP_PATH}")));
+
+        // Disabling must restore the original InputMethod line verbatim.
+        remove_kwin_input_method_in_file(&path).expect("disable");
+        let restored = fs::read_to_string(&path).expect("read restored");
+        assert!(
+            restored.contains("InputMethod=/usr/share/applications/org.kde.maliit.desktop"),
+            "expected previous maliit InputMethod to be restored, got:\n{restored}"
+        );
+        assert!(!restored.contains("wlboard-im.desktop"));
+        assert!(!restored.contains("VirtualKeyboardEnabled=true"));
+        assert!(restored.contains("LatencyPolicy=Low"));
+        assert!(restored.contains("EnablePrimarySelection=true"));
+        assert!(
+            !backup_path_for_kwinrc(&path).exists(),
+            "backup file must be cleaned up after restoring"
+        );
+
+        // A second disable must leave the restored non-wlboard InputMethod untouched.
+        remove_kwin_input_method_in_file(&path).expect("second disable");
+        let after_second_disable = fs::read_to_string(&path).expect("read after second disable");
+        assert!(
+            after_second_disable
+                .contains("InputMethod=/usr/share/applications/org.kde.maliit.desktop")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kwinrc_removes_input_method_cleanly_when_no_prior_input_method_existed() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_kwinrc_no_prior_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("kwinrc");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(&path, "[Wayland]\nEnablePrimarySelection=true\n").expect("write initial");
+
+        set_kwin_input_method_in_file(&path, IM_DESKTOP_PATH).expect("enable");
+        let enabled = fs::read_to_string(&path).expect("read enabled");
+        assert!(enabled.contains(&format!("InputMethod[$e]={IM_DESKTOP_PATH}")));
+
+        remove_kwin_input_method_in_file(&path).expect("disable");
+        let disabled = fs::read_to_string(&path).expect("read disabled");
+        assert!(!disabled.contains("InputMethod"));
+        assert!(!disabled.contains("VirtualKeyboardEnabled=true"));
+        assert!(disabled.contains("EnablePrimarySelection=true"));
 
         let _ = fs::remove_dir_all(&dir);
     }
