@@ -50,6 +50,7 @@ pub struct KeyboardState {
     pub presets: Vec<UserPreset>,
     pub input_backend_status: String,
     pub layout_sync_status: String,
+    compact_tv_overridden: bool,
 }
 
 impl KeyboardState {
@@ -75,7 +76,8 @@ impl KeyboardState {
         }
         config.clamp();
 
-        let panels = panel_store.load_all(registry.get("en"));
+        let (panels, overridden_builtins) = panel_store.load_all_with_overrides(registry.get("en"));
+        let compact_tv_overridden = overridden_builtins.contains(PANEL_COMPACT_TV);
         if !panels.iter().any(|p| p.id == config.layout.active_panel) {
             config.layout.active_panel = PANEL_STANDARD.to_owned();
         }
@@ -98,6 +100,7 @@ impl KeyboardState {
             presets,
             input_backend_status: "Initializing...".to_owned(),
             layout_sync_status: "Local layout switching".to_owned(),
+            compact_tv_overridden,
         }
     }
 
@@ -200,7 +203,7 @@ impl KeyboardState {
     #[must_use]
     pub fn active_panel_def(&self) -> PanelDefinition {
         let id = &self.config.layout.active_panel;
-        if id == PANEL_COMPACT_TV {
+        if id == PANEL_COMPACT_TV && !self.compact_tv_overridden {
             // If the user has not customized compact_tv, dynamically rebuild for the active language's alpha rows & page
             if self.compact_page == CompactPage::SymbolsNav {
                 return build_compact_tv_panel(self.active_layout(), CompactPage::SymbolsNav);
@@ -480,7 +483,9 @@ impl KeyboardState {
 
     /// Refresh cached panels from disk.
     pub fn reload_panels(&mut self, store: &PanelStore) {
-        self.panels = store.load_all(self.registry.get("en"));
+        let (panels, overridden_builtins) = store.load_all_with_overrides(self.registry.get("en"));
+        self.panels = panels;
+        self.compact_tv_overridden = overridden_builtins.contains(PANEL_COMPACT_TV);
         if !self
             .panels
             .iter()
@@ -561,5 +566,75 @@ mod tests {
             .clone();
         let cmds = state.press_grid_key(ContactId::Pointer, &key_a, false);
         assert!(cmds.contains(&InputCommand::TypeText("ą".to_owned())));
+    }
+
+    #[test]
+    fn compact_tv_and_builtin_panel_overrides_are_honored_by_state() {
+        let base = std::env::temp_dir().join(format!(
+            "wlboard_state_override_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pstore = PresetStore::with_dir(base.join("presets"));
+        let panstore = PanelStore::with_dir(base.join("panels"));
+        let reg = LayoutRegistry::new();
+
+        let mut custom_compact = build_compact_tv_panel(reg.get("en"), CompactPage::Letters);
+        custom_compact.name = "My Compact TV".to_owned();
+        custom_compact.keys.push(crate::panel::GridKeySpec {
+            id: "custom_tv_btn".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            action: GridKeyAction::TextSnippet {
+                text: "TV!".to_owned(),
+            },
+            role: KeyRole::Action,
+            label: "TV!".to_owned(),
+            shift_label: String::new(),
+            icon: None,
+            symbol_icon: None,
+            color_override: None,
+        });
+        panstore
+            .save(&custom_compact)
+            .expect("save compact_tv override");
+
+        let mut custom_numpad = crate::panel::build_numpad_nav_panel();
+        custom_numpad.name = "My Numpad".to_owned();
+        panstore
+            .save(&custom_numpad)
+            .expect("save numpad_nav override");
+
+        let mut state = KeyboardState::new(AppConfig::default(), &pstore, &panstore);
+        assert_eq!(state.panels.len(), 4);
+
+        assert!(state.set_panel(PANEL_COMPACT_TV));
+        let active_tv = state.active_panel_def();
+        assert_eq!(active_tv.id, PANEL_COMPACT_TV);
+        assert_eq!(active_tv.name, "My Compact TV");
+        assert!(active_tv.keys.iter().any(|k| k.id == "custom_tv_btn"));
+
+        assert!(state.set_panel(crate::panel::PANEL_NUMPAD_NAV));
+        let active_num = state.active_panel_def();
+        assert_eq!(active_num.id, crate::panel::PANEL_NUMPAD_NAV);
+        assert_eq!(active_num.name, "My Numpad");
+
+        // Deleting the compact_tv override restores dynamic Compact TV behavior.
+        panstore
+            .delete(PANEL_COMPACT_TV)
+            .expect("delete compact_tv override");
+        state.reload_panels(&panstore);
+        assert!(state.set_panel(PANEL_COMPACT_TV));
+        let restored = state.active_panel_def();
+        assert_eq!(restored.name, "Compact TV");
+        assert!(!restored.keys.iter().any(|k| k.id == "custom_tv_btn"));
+
+        state.toggle_compact_page();
+        let sym_page = state.active_panel_def();
+        assert!(sym_page.keys.iter().any(|k| k.label == "ABC"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

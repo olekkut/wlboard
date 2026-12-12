@@ -1,7 +1,7 @@
 //! Unified 2D 0.5-unit snap-grid panel model, 4 built-in starter panels
 //! (`Standard`, `Compact TV`, `Numpad & Nav`, `Shortcuts & Media`), and JSON `PanelStore`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1659,8 +1659,16 @@ impl PanelStore {
     /// Load all panels: built-in defaults (with user disk overrides merged by `id`) + custom user panels.
     #[must_use]
     pub fn load_all(&self, default_layout: &LayoutDefinition) -> Vec<PanelDefinition> {
+        self.load_all_with_overrides(default_layout).0
+    }
+
+    pub(crate) fn load_all_with_overrides(
+        &self,
+        default_layout: &LayoutDefinition,
+    ) -> (Vec<PanelDefinition>, HashSet<String>) {
         let mut by_id: HashMap<String, PanelDefinition> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
+        let mut overridden_builtins: HashSet<String> = HashSet::new();
 
         for panel in Self::builtin_panels(default_layout) {
             order.push(panel.id.clone());
@@ -1680,6 +1688,7 @@ impl PanelStore {
                     panel.sanitize();
                     if by_id.contains_key(&panel.id) {
                         panel.built_in = true;
+                        overridden_builtins.insert(panel.id.clone());
                         by_id.insert(panel.id.clone(), panel);
                     } else {
                         custom.push(panel);
@@ -1693,10 +1702,11 @@ impl PanelStore {
             }
         }
 
-        order
+        let panels = order
             .into_iter()
             .filter_map(|id| by_id.remove(&id))
-            .collect()
+            .collect();
+        (panels, overridden_builtins)
     }
 
     /// Save (create or overwrite) a panel JSON atomically.
@@ -1725,6 +1735,9 @@ impl PanelStore {
     /// Delete a saved panel JSON override or custom panel from disk.
     pub fn delete(&self, id: &str) -> Result<(), PanelError> {
         let slug = PresetStore::sanitize_slug(id);
+        if slug.is_empty() {
+            return Err(PanelError::NotFound(id.to_owned()));
+        }
         let path = self.dir.join(format!("{slug}.json"));
         if path.exists() {
             fs::remove_file(path)?;
@@ -1738,6 +1751,9 @@ impl PanelStore {
     #[must_use]
     pub fn has_override(&self, id: &str) -> bool {
         let slug = PresetStore::sanitize_slug(id);
+        if slug.is_empty() {
+            return false;
+        }
         self.dir.join(format!("{slug}.json")).exists()
     }
 }
@@ -1829,6 +1845,58 @@ mod tests {
 
         store.delete("my-macros").expect("delete custom panel");
         assert_eq!(store.load_all(reg.get("en")).len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_panel_overrides_preserve_ids_without_duplicating() {
+        let dir = std::env::temp_dir().join(format!(
+            "wlboard_panels_builtin_override_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PanelStore::with_dir(&dir);
+        let reg = LayoutRegistry::new();
+
+        for mut panel in PanelStore::builtin_panels(reg.get("en")) {
+            let expected_id = panel.id.clone();
+            panel.name = format!("Custom {}", panel.name);
+            let saved = store.save(&panel).expect("save built-in override");
+            assert_eq!(
+                saved.id, expected_id,
+                "saving built-in panel must preserve its exact ID"
+            );
+            assert!(
+                store.has_override(&expected_id),
+                "has_override should be true for {expected_id}"
+            );
+        }
+
+        let loaded = store.load_all(reg.get("en"));
+        assert_eq!(
+            loaded.len(),
+            4,
+            "overriding built-in panels must not create duplicates"
+        );
+        for panel in &loaded {
+            assert!(panel.built_in);
+            assert!(
+                panel.name.starts_with("Custom "),
+                "expected overridden name for {}, got {}",
+                panel.id,
+                panel.name
+            );
+        }
+
+        for id in [
+            PANEL_STANDARD,
+            PANEL_COMPACT_TV,
+            PANEL_NUMPAD_NAV,
+            PANEL_SHORTCUTS_MEDIA,
+        ] {
+            store.delete(id).expect("delete built-in override");
+            assert!(!store.has_override(id));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
