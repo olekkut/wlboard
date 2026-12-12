@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use futures_lite::StreamExt;
 use tracing::{debug, info, warn};
@@ -312,15 +312,17 @@ async fn reload_kde_keyboard_config(conn: &Connection) {
     if let Ok(kwin) = KWinReconfigureProxy::new(conn).await {
         let _ = kwin.reconfigure().await;
     }
-    // 2. Also emit KDE's keyboard config-changed D-Bus signal if qdbus6/dbus-send is present
-    let _ = Command::new("dbus-send")
-        .args([
+    // 2. Also emit KDE's keyboard config-changed D-Bus signal off-thread with a bounded timeout.
+    crate::process::spawn_command_with_timeout(
+        "dbus-send",
+        &[
             "--session",
             "--type=signal",
             "/Layouts",
             "org.kde.keyboard.reloadConfig",
-        ])
-        .status();
+        ],
+        Duration::from_secs(2),
+    );
 }
 
 /// Subscribe to KDE Plasma `layoutChanged` signals and forward normalized codes via callback.

@@ -230,6 +230,16 @@ impl InputManager {
         }
     }
 
+    /// Deactivate the active input-method context, releasing all held keysyms before destroying it.
+    /// Returns `true` if `ctx` matched and was destroyed by this call.
+    pub fn deactivate_input_method_context(&mut self, ctx: &ZwpInputMethodContextV1) -> bool {
+        if let Some(ref mut im) = self.im_backend {
+            im.deactivate_context(ctx)
+        } else {
+            false
+        }
+    }
+
     pub fn update_input_method_serial(&mut self, serial: u32) {
         if let Some(ref mut im) = self.im_backend {
             im.update_serial(serial);

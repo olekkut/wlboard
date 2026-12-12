@@ -2771,8 +2771,9 @@ impl Dispatch2<ZwpInputMethodV1, WlboardRuntime> for InputMethodData {
             }
             zwp_input_method_v1::Event::Deactivate { context } => {
                 info!("zwp_input_method_v1::Deactivate received — hiding virtual keyboard");
-                context.destroy();
-                state.input.deactivate_input_method();
+                if !state.input.deactivate_input_method_context(&context) {
+                    context.destroy();
+                }
                 state.destroy_keyboard_surface();
                 let _ = conn.flush();
             }

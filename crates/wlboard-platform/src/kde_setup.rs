@@ -8,6 +8,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use tracing::warn;
+
+use crate::process::{CommandTimeoutError, run_command_status_with_timeout};
+
+const KBUILDSYCOCA_TIMEOUT: Duration = Duration::from_secs(5);
+const DBUS_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const IM_DESKTOP_PATH: &str = "/usr/share/applications/io.github.olekkut.wlboard-im.desktop";
 const ENV_CONF_FILENAME: &str = "70-wlboard-kwin.conf";
@@ -107,17 +116,8 @@ pub fn enable_kde_lockscreen_support() -> Result<String, String> {
     )
     .map_err(|e| format!("Failed writing {}: {e}", env_conf.display()))?;
 
-    // Best-effort KDE cache & KWin reconfigure so KWin loads wlboard-im immediately
-    let _ = Command::new("kbuildsycoca6").status();
-    let _ = Command::new("dbus-send")
-        .args([
-            "--session",
-            "--type=method_call",
-            "--dest=org.kde.KWin",
-            "/KWin",
-            "org.kde.KWin.reconfigure",
-        ])
-        .status();
+    // Best-effort KDE cache & KWin reconfigure off the UI thread with bounded timeouts.
+    spawn_kde_kwin_reconfigure();
 
     Ok("Enabled! Log out & back in once for mouse Lockscreen support.".to_owned())
 }
@@ -139,18 +139,40 @@ pub fn disable_kde_lockscreen_support() -> Result<String, String> {
             .map_err(|e| format!("Failed removing {}: {e}", env_conf.display()))?;
     }
 
-    let _ = Command::new("kbuildsycoca6").status();
-    let _ = Command::new("dbus-send")
-        .args([
-            "--session",
-            "--type=method_call",
-            "--dest=org.kde.KWin",
-            "/KWin",
-            "org.kde.KWin.reconfigure",
-        ])
-        .status();
+    spawn_kde_kwin_reconfigure();
 
     Ok("Disabled KDE Lockscreen integration (system restored cleanly).".to_owned())
+}
+
+fn spawn_kde_kwin_reconfigure() {
+    let _ = thread::Builder::new()
+        .name("wlboard-kde-reload".to_owned())
+        .spawn(|| {
+            if let Err(CommandTimeoutError::TimedOut) =
+                run_command_status_with_timeout("kbuildsycoca6", &[], KBUILDSYCOCA_TIMEOUT)
+            {
+                warn!(
+                    "kbuildsycoca6 timed out after {:?} and was terminated",
+                    KBUILDSYCOCA_TIMEOUT
+                );
+            }
+            if let Err(CommandTimeoutError::TimedOut) = run_command_status_with_timeout(
+                "dbus-send",
+                &[
+                    "--session",
+                    "--type=method_call",
+                    "--dest=org.kde.KWin",
+                    "/KWin",
+                    "org.kde.KWin.reconfigure",
+                ],
+                DBUS_NOTIFY_TIMEOUT,
+            ) {
+                warn!(
+                    "dbus-send KWin.reconfigure timed out after {:?} and was terminated",
+                    DBUS_NOTIFY_TIMEOUT
+                );
+            }
+        });
 }
 
 /// Remove the `KWIN_IM_SHOW_ALWAYS=1` override file if the user wants touch-only IM activation.

@@ -9,6 +9,7 @@ pub mod input;
 pub mod ipc;
 pub mod kde_setup;
 pub mod layout_sync;
+pub mod process;
 pub mod tray;
 
 use std::sync::mpsc::{self, Receiver, Sender};
