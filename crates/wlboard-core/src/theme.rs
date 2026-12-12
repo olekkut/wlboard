@@ -28,23 +28,21 @@ impl Color {
         Self { a, ..self }
     }
 
-    /// Parse `#RRGGBB` or `RRGGBB` hex string.
+    /// Parse `#RRGGBB`, `RRGGBB`, `#RRGGBBAA`, or `RRGGBBAA` hex string.
     #[must_use]
     pub fn from_hex(input: &str) -> Option<Self> {
         let s = input.trim().trim_start_matches('#');
-        if s.len() == 6 {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-            Some(Self::rgb(r, g, b))
-        } else if s.len() == 8 {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        if !s.is_ascii() || !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        if s.len() == 8 {
             let a = u8::from_str_radix(&s[6..8], 16).ok()?;
             Some(Self::rgba(r, g, b, a))
         } else {
-            None
+            Some(Self::rgb(r, g, b))
         }
     }
 
@@ -562,5 +560,41 @@ mod tests {
         assert!((i16::from(cobalt.r) - i16::from(rebuilt.r)).abs() <= 1);
         assert!((i16::from(cobalt.g) - i16::from(rebuilt.g)).abs() <= 1);
         assert!((i16::from(cobalt.b) - i16::from(rebuilt.b)).abs() <= 1);
+    }
+
+    #[test]
+    fn from_hex_rejects_non_ascii_without_panicking() {
+        // Multi-byte UTF-8 strings whose byte lengths hit 6 or 8 (and non-6/8 edge cases)
+        // must return None instead of panicking on invalid UTF-8 slice boundaries.
+        let invalid_inputs = [
+            "€€",      // 6 UTF-8 bytes
+            "#€€",     // 7 bytes total, 6 after '#'
+            "#€€€",    // 10 bytes total, 9 after '#'
+            "€€a",     // 7 UTF-8 bytes
+            "€€ab",    // 8 UTF-8 bytes
+            "#€€ab",   // 8 UTF-8 bytes after '#'
+            "ab€€",    // 8 UTF-8 bytes, splits inside second slice
+            "abcdeéa", // 8 UTF-8 bytes, splits inside third slice
+            "🔥🔥",    // 8 UTF-8 bytes (two 4-byte chars)
+            "#🔥🔥",   // 8 UTF-8 bytes after '#'
+            "+1+2+3",  // ASCII non-hex signs must also be rejected
+        ];
+
+        for input in invalid_inputs {
+            assert_eq!(
+                Color::from_hex(input),
+                None,
+                "expected None for invalid hex input {input:?}"
+            );
+        }
+
+        assert_eq!(
+            Color::from_hex("2f81f7"),
+            Some(Color::rgb(0x2F, 0x81, 0xF7))
+        );
+        assert_eq!(
+            Color::from_hex("  #2F81F780  "),
+            Some(Color::rgba(0x2F, 0x81, 0xF7, 0x80))
+        );
     }
 }
