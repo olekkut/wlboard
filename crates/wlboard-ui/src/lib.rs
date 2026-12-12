@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use tracing::{info, warn};
 
+pub mod app_core;
 pub mod canvas;
 pub mod clipboard;
 pub mod icons;
@@ -16,6 +17,11 @@ pub mod settings_view;
 pub mod text_field;
 pub mod wayland;
 pub mod x11_backend;
+
+pub use app_core::{
+    AppCore, AppEffect, KdeLockscreenAction, KeyboardHitContext, OpenWindows, PlatformBackend,
+    PointerDownOutcome, SddmAction, SurfaceTarget, TraySnapshot, execute_effects,
+};
 
 pub use canvas::UiRenderer;
 pub use clipboard::ClipboardBridge;
