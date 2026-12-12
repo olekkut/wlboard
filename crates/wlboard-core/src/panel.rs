@@ -1956,18 +1956,15 @@ mod tests {
         assert_eq!(pl_a.display_labels(true, true, true).0, "Ą");
         assert_eq!(pl_a.display_labels(true, false, true).0, "ą");
 
-        // KeySpec::display_labels (layout.rs) must follow the same rule.
-        let fr_rows = reg.build_rows(
-            "fr",
-            crate::layout::KeyboardStyle::Standard,
-            crate::layout::CompactPage::Letters,
-        );
-        let fr_ugrave_spec = fr_rows
-            .iter()
-            .flatten()
+        // Live build_standard_panel() resolution must agree on French ù/%.
+        let fr_panel = build_standard_panel();
+        let fr_ugrave_grid = fr_panel
+            .keys
+            .into_iter()
             .find(|k| k.id == "KEY_APOSTROPHE")
-            .expect("French ù key");
-        assert_eq!(fr_ugrave_spec.display_labels(false, true, false).0, "ù");
-        assert_eq!(fr_ugrave_spec.display_labels(true, false, false).0, "%");
+            .expect("Standard panel must include KEY_APOSTROPHE");
+        let fr_ugrave_live = ResolvedGridKey::resolve(fr_ugrave_grid, reg.get("fr"));
+        assert_eq!(fr_ugrave_live.display_labels(false, true, false).0, "ù");
+        assert_eq!(fr_ugrave_live.display_labels(true, false, false).0, "%");
     }
 }
