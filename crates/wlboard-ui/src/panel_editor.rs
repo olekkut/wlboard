@@ -652,6 +652,11 @@ impl PanelEditorView {
         PanelEditorAction::None
     }
 
+    /// Cancel an active canvas drag without saving (used on touch cancel or window close).
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
     /// Feed raw evdev keyboard input into the focused inline field (`PanelName`, `KeyLabel`, `SnippetText`).
     /// Supports `Ctrl+A` (Select All), `Ctrl+C` (Copy), `Ctrl+X` (Cut), and `Ctrl+V` (Paste).
     pub fn handle_key_input(

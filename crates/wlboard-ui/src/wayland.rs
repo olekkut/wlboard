@@ -6,6 +6,7 @@
 //! - Built-in themed 3-pane `xdg_toplevel` **Panel Editor** window (`960×590` draggable + 8-edge resizable)
 //! - True `wl_touch` multi-touch + `wl_pointer` + raw `wl_keyboard`
 
+use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +43,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tiny_skia::Pixmap;
 use tracing::{debug, info, warn};
-use wayland_client::backend::ObjectData;
+use wayland_client::backend::{ObjectData, ObjectId};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
@@ -176,6 +177,134 @@ struct ToplevelSurfaceState {
     dirty: bool,
 }
 
+/// Logical window/surface owned by the Wayland runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceTarget {
+    Keyboard,
+    Settings,
+    Editor,
+}
+
+/// Logical window eligible to receive physical `wl_keyboard` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardInputTarget {
+    Settings,
+    Editor,
+}
+
+/// Snapshot of currently open Wayland surfaces, keyed by surface ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenSurfaces<Id> {
+    keyboard: Option<Id>,
+    settings: Option<Id>,
+    editor: Option<Id>,
+}
+
+fn classify_surface<Id: PartialEq>(surface: &Id, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+    if open.keyboard.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Keyboard)
+    } else if open.settings.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Settings)
+    } else if open.editor.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Editor)
+    } else {
+        None
+    }
+}
+
+fn route_keyboard_input<Id: PartialEq>(
+    focused_surface: Option<&Id>,
+    open: &OpenSurfaces<Id>,
+) -> Option<KeyboardInputTarget> {
+    match classify_surface(focused_surface?, open)? {
+        SurfaceTarget::Settings => Some(KeyboardInputTarget::Settings),
+        SurfaceTarget::Editor => Some(KeyboardInputTarget::Editor),
+        SurfaceTarget::Keyboard => None,
+    }
+}
+
+fn route_touch_event<Id: PartialEq>(
+    touch_id: i32,
+    active_touches: &HashMap<i32, Id>,
+    open: &OpenSurfaces<Id>,
+) -> Option<SurfaceTarget> {
+    let surface = active_touches.get(&touch_id)?;
+    classify_surface(surface, open)
+}
+
+#[derive(Debug, Clone)]
+struct InputSurfaceTracker<Id> {
+    keyboard_focus: Option<Id>,
+    touch_surfaces: HashMap<i32, Id>,
+}
+
+impl<Id> Default for InputSurfaceTracker<Id> {
+    fn default() -> Self {
+        Self {
+            keyboard_focus: None,
+            touch_surfaces: HashMap::new(),
+        }
+    }
+}
+
+impl<Id: PartialEq> InputSurfaceTracker<Id> {
+    fn on_keyboard_enter(&mut self, surface: Id) {
+        self.keyboard_focus = Some(surface);
+    }
+
+    fn on_keyboard_leave(&mut self, surface: &Id) -> bool {
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            self.keyboard_focus = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_keyboard_focus(&mut self) {
+        self.keyboard_focus = None;
+    }
+
+    fn keyboard_target(&self, open: &OpenSurfaces<Id>) -> Option<KeyboardInputTarget> {
+        route_keyboard_input(self.keyboard_focus.as_ref(), open)
+    }
+
+    fn on_touch_down(
+        &mut self,
+        touch_id: i32,
+        surface: Id,
+        open: &OpenSurfaces<Id>,
+    ) -> Option<SurfaceTarget> {
+        let target = classify_surface(&surface, open)?;
+        self.touch_surfaces.insert(touch_id, surface);
+        Some(target)
+    }
+
+    fn on_touch_motion(&self, touch_id: i32, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+        route_touch_event(touch_id, &self.touch_surfaces, open)
+    }
+
+    fn on_touch_up(&mut self, touch_id: i32, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+        let target = route_touch_event(touch_id, &self.touch_surfaces, open);
+        self.touch_surfaces.remove(&touch_id);
+        target
+    }
+
+    fn clear_touches(&mut self) {
+        self.touch_surfaces.clear();
+    }
+
+    fn on_surface_closed(&mut self, surface: &Id) -> bool {
+        self.touch_surfaces.retain(|_, tracked| tracked != surface);
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            self.keyboard_focus = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct WlboardRuntime {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -220,6 +349,7 @@ struct WlboardRuntime {
     hovered_toolbar: Option<KeyboardHit>,
     kb_drag: Option<KeyboardDragMode>,
     repeat: Option<RepeatState>,
+    input_tracker: InputSurfaceTracker<ObjectId>,
     physical_shift_held: bool,
     physical_ctrl_held: bool,
     config_dirty_since: Option<Instant>,
@@ -396,6 +526,7 @@ pub fn run_wayland_app(
         hovered_toolbar: None,
         kb_drag: None,
         repeat: None,
+        input_tracker: InputSurfaceTracker::default(),
         physical_shift_held: false,
         physical_ctrl_held: false,
         config_dirty_since: None,
@@ -712,22 +843,45 @@ impl WlboardRuntime {
         }
     }
 
+    fn open_surfaces(&self) -> OpenSurfaces<ObjectId> {
+        OpenSurfaces {
+            keyboard: self.kb_surface.as_ref().map(|kb| kb.kind.wl_surface().id()),
+            settings: self
+                .settings_surface
+                .as_ref()
+                .map(|s| s.window.wl_surface().id()),
+            editor: self
+                .editor_surface
+                .as_ref()
+                .map(|e| e.window.wl_surface().id()),
+        }
+    }
+
+    fn clear_surface_tracking(&mut self, surface_id: &ObjectId) {
+        if self.input_tracker.on_surface_closed(surface_id) {
+            self.physical_shift_held = false;
+            self.physical_ctrl_held = false;
+        }
+    }
+
     fn destroy_keyboard_surface(&mut self) {
         self.pending_im_show = false;
         self.release_all_keys();
         self.kb_drag = None;
         self.hovered_toolbar = None;
         self.state.hovered_key_id = None;
-        if let Some(kb) = self.kb_surface.take()
-            && let KeyboardSurfaceKind::InputPanel {
+        if let Some(kb) = self.kb_surface.take() {
+            self.clear_surface_tracking(&kb.kind.wl_surface().id());
+            if let KeyboardSurfaceKind::InputPanel {
                 surface,
                 panel_surface,
             } = kb.kind
-        {
-            surface.attach(None, 0, 0);
-            surface.commit();
-            drop(panel_surface);
-            surface.destroy();
+            {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                drop(panel_surface);
+                surface.destroy();
+            }
         }
         self.state.visible = false;
         self.release_pool_if_hidden();
@@ -772,9 +926,12 @@ impl WlboardRuntime {
     }
 
     fn destroy_settings_surface(&mut self) {
-        self.settings_surface = None;
+        if let Some(s) = self.settings_surface.take() {
+            self.clear_surface_tracking(&s.window.wl_surface().id());
+        }
         self.state.settings_open = false;
         self.settings_view.focused_field = None;
+        self.settings_view.pointer_up();
         self.release_pool_if_hidden();
         self.mark_keyboard_dirty();
     }
@@ -814,9 +971,12 @@ impl WlboardRuntime {
     }
 
     fn destroy_editor_surface(&mut self) {
-        self.editor_surface = None;
+        if let Some(e) = self.editor_surface.take() {
+            self.clear_surface_tracking(&e.window.wl_surface().id());
+        }
         self.state.panel_editor_open = false;
         self.editor_view.focused_field = None;
+        self.editor_view.cancel_drag();
         self.release_pool_if_hidden();
         self.mark_keyboard_dirty();
     }
@@ -2101,11 +2261,15 @@ impl SeatHandler for WlboardRuntime {
         if capability == Capability::Touch
             && let Some(t) = self.touch.take()
         {
+            self.input_tracker.clear_touches();
             t.release();
         }
         if capability == Capability::Keyboard
             && let Some(k) = self.wl_keyboard.take()
         {
+            self.input_tracker.clear_keyboard_focus();
+            self.physical_shift_held = false;
+            self.physical_ctrl_held = false;
             k.release();
         }
     }
@@ -2285,46 +2449,54 @@ impl TouchHandler for WlboardRuntime {
         position: (f64, f64),
     ) {
         let p = Point::new(position.0 as f32, position.1 as f32);
-        if self.is_keyboard_surface(&surface) {
-            self.handle_kb_press(ContactId::Touch(id), p, false, qh);
-        } else if self.is_settings_surface(&surface) {
-            let prev_focus = self.settings_view.focused_field;
-            let action = self
-                .settings_view
-                .pointer_down(p, &mut self.state, &self.preset_store);
-            if action == SettingsAction::StartWindowMove {
-                if let Some(seat) = self.resolve_seat(qh)
-                    && let Some(ref s) = self.settings_surface
-                {
-                    s.window.move_(&seat, serial);
-                    let _ = conn.flush();
-                }
-                if prev_focus != self.settings_view.focused_field {
-                    self.mark_settings_dirty();
-                    self.redraw_settings_if_needed(qh);
-                }
-                return;
+        let open = self.open_surfaces();
+        let Some(target) = self.input_tracker.on_touch_down(id, surface.id(), &open) else {
+            return;
+        };
+        match target {
+            SurfaceTarget::Keyboard => {
+                self.handle_kb_press(ContactId::Touch(id), p, false, qh);
             }
-            self.handle_settings_action(action, qh);
-        } else if self.is_editor_surface(&surface) {
-            let prev_focus = self.editor_view.focused_field;
-            let action = self
-                .editor_view
-                .pointer_down(p, &mut self.state, &self.panel_store);
-            if action == PanelEditorAction::StartWindowMove {
-                if let Some(seat) = self.resolve_seat(qh)
-                    && let Some(ref e) = self.editor_surface
-                {
-                    e.window.move_(&seat, serial);
-                    let _ = conn.flush();
+            SurfaceTarget::Settings => {
+                let prev_focus = self.settings_view.focused_field;
+                let action =
+                    self.settings_view
+                        .pointer_down(p, &mut self.state, &self.preset_store);
+                if action == SettingsAction::StartWindowMove {
+                    if let Some(seat) = self.resolve_seat(qh)
+                        && let Some(ref s) = self.settings_surface
+                    {
+                        s.window.move_(&seat, serial);
+                        let _ = conn.flush();
+                    }
+                    if prev_focus != self.settings_view.focused_field {
+                        self.mark_settings_dirty();
+                        self.redraw_settings_if_needed(qh);
+                    }
+                    return;
                 }
-                if prev_focus != self.editor_view.focused_field {
-                    self.mark_editor_dirty();
-                    self.redraw_editor_if_needed(qh);
-                }
-                return;
+                self.handle_settings_action(action, qh);
             }
-            self.handle_editor_action(action, qh);
+            SurfaceTarget::Editor => {
+                let prev_focus = self.editor_view.focused_field;
+                let action = self
+                    .editor_view
+                    .pointer_down(p, &mut self.state, &self.panel_store);
+                if action == PanelEditorAction::StartWindowMove {
+                    if let Some(seat) = self.resolve_seat(qh)
+                        && let Some(ref e) = self.editor_surface
+                    {
+                        e.window.move_(&seat, serial);
+                        let _ = conn.flush();
+                    }
+                    if prev_focus != self.editor_view.focused_field {
+                        self.mark_editor_dirty();
+                        self.redraw_editor_if_needed(qh);
+                    }
+                    return;
+                }
+                self.handle_editor_action(action, qh);
+            }
         }
     }
 
@@ -2337,12 +2509,22 @@ impl TouchHandler for WlboardRuntime {
         _time: u32,
         id: i32,
     ) {
-        self.settings_view.pointer_up();
-        let ed_act = self
-            .editor_view
-            .pointer_up(&mut self.state, &self.panel_store);
-        self.handle_editor_action(ed_act, qh);
-        self.handle_kb_release(ContactId::Touch(id), qh);
+        let open = self.open_surfaces();
+        match self.input_tracker.on_touch_up(id, &open) {
+            Some(SurfaceTarget::Keyboard) => {
+                self.handle_kb_release(ContactId::Touch(id), qh);
+            }
+            Some(SurfaceTarget::Settings) => {
+                self.settings_view.pointer_up();
+            }
+            Some(SurfaceTarget::Editor) => {
+                let ed_act = self
+                    .editor_view
+                    .pointer_up(&mut self.state, &self.panel_store);
+                self.handle_editor_action(ed_act, qh);
+            }
+            None => {}
+        }
     }
 
     fn motion(
@@ -2351,18 +2533,26 @@ impl TouchHandler for WlboardRuntime {
         qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         _time: u32,
-        _id: i32,
+        id: i32,
         position: (f64, f64),
     ) {
         let p = Point::new(position.0 as f32, position.1 as f32);
-        if self.kb_drag.is_some() {
-            self.handle_kb_motion(p, conn, qh);
-        } else if self.editor_surface.is_some() {
-            let action = self.editor_view.pointer_motion(p);
-            self.handle_editor_action(action, qh);
-        } else if self.settings_surface.is_some() {
-            let action = self.settings_view.pointer_motion(p, &mut self.state);
-            self.handle_settings_action(action, qh);
+        let open = self.open_surfaces();
+        match self.input_tracker.on_touch_motion(id, &open) {
+            Some(SurfaceTarget::Keyboard) => {
+                if self.kb_drag.is_some() {
+                    self.handle_kb_motion(p, conn, qh);
+                }
+            }
+            Some(SurfaceTarget::Settings) => {
+                let action = self.settings_view.pointer_motion(p, &mut self.state);
+                self.handle_settings_action(action, qh);
+            }
+            Some(SurfaceTarget::Editor) => {
+                let action = self.editor_view.pointer_motion(p);
+                self.handle_editor_action(action, qh);
+            }
+            None => {}
         }
     }
 
@@ -2388,8 +2578,11 @@ impl TouchHandler for WlboardRuntime {
     }
 
     fn cancel(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
+        self.input_tracker.clear_touches();
         self.kb_drag = None;
         self.release_all_keys();
+        self.settings_view.pointer_up();
+        self.editor_view.cancel_drag();
         self.mark_keyboard_dirty();
         self.redraw_dirty(qh);
     }
@@ -2422,6 +2615,15 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
         qh: &QueueHandle<WlboardRuntime>,
     ) {
         match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.input_tracker.on_keyboard_enter(surface.id());
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if state.input_tracker.on_keyboard_leave(&surface.id()) {
+                    state.physical_shift_held = false;
+                    state.physical_ctrl_held = false;
+                }
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: wl_state,
@@ -2441,33 +2643,38 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                     return;
                 }
                 if pressed {
+                    let open = state.open_surfaces();
+                    let Some(target) = state.input_tracker.keyboard_target(&open) else {
+                        return;
+                    };
                     let clip = if state.physical_ctrl_held && kc == KeyCode::V {
                         state.clipboard.paste()
                     } else {
                         None
                     };
-                    if state.editor_surface.is_some()
-                        && (state.editor_view.focused_field.is_some() || kc == KeyCode::DELETE)
-                    {
-                        let action = state.editor_view.handle_key_input(
-                            kc,
-                            state.physical_shift_held,
-                            state.physical_ctrl_held,
-                            clip.as_deref(),
-                            &mut state.state,
-                            &state.panel_store,
-                        );
-                        state.handle_editor_action(action, qh);
-                    } else if state.settings_surface.is_some() {
-                        let action = state.settings_view.handle_key_input(
-                            kc,
-                            state.physical_shift_held,
-                            state.physical_ctrl_held,
-                            clip.as_deref(),
-                            &mut state.state,
-                            &state.preset_store,
-                        );
-                        state.handle_settings_action(action, qh);
+                    match target {
+                        KeyboardInputTarget::Editor => {
+                            let action = state.editor_view.handle_key_input(
+                                kc,
+                                state.physical_shift_held,
+                                state.physical_ctrl_held,
+                                clip.as_deref(),
+                                &mut state.state,
+                                &state.panel_store,
+                            );
+                            state.handle_editor_action(action, qh);
+                        }
+                        KeyboardInputTarget::Settings => {
+                            let action = state.settings_view.handle_key_input(
+                                kc,
+                                state.physical_shift_held,
+                                state.physical_ctrl_held,
+                                clip.as_deref(),
+                                &mut state.state,
+                                &state.preset_store,
+                            );
+                            state.handle_settings_action(action, qh);
+                        }
                     }
                 }
             }
@@ -2603,3 +2810,237 @@ impl Dispatch2<ZwpInputPanelSurfaceV1, WlboardRuntime> for InputMethodData {
 
 delegate_registry!(WlboardRuntime);
 delegate_dispatch2!(WlboardRuntime);
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::settings_view::FocusedField;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn keyboard_input_routes_only_to_focused_surface_and_delete_in_settings_preserves_editor() {
+        let open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        // No focus yet, overlay focus, and unknown surface focus must never route to Settings/Editor.
+        assert_eq!(tracker.keyboard_target(&open), None);
+        tracker.on_keyboard_enter(1);
+        assert_eq!(tracker.keyboard_target(&open), None);
+        tracker.on_keyboard_enter(99);
+        assert_eq!(tracker.keyboard_target(&open), None);
+
+        // Set up real Settings + Panel Editor state with a selected key in the editor.
+        let temp_root = std::env::temp_dir().join(format!(
+            "wlboard_wayland_route_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _cleanup = TempDirGuard(temp_root.clone());
+        let preset_store = PresetStore::with_dir(temp_root.join("presets"));
+        let panel_store = PanelStore::with_dir(temp_root.join("panels"));
+        let mut kb_state = KeyboardState::new(AppConfig::default(), &preset_store, &panel_store);
+        let mut settings_view = SettingsView::new(&kb_state.config.appearance);
+        settings_view.focused_field = Some(FocusedField::PresetName);
+        settings_view.preset_name_input = "MyPreset".to_owned();
+        let mut editor_view = PanelEditorView::new(&kb_state);
+        assert!(editor_view.selected_key_idx.is_some());
+        let initial_key_count = editor_view.editing_panel.keys.len();
+
+        // Focusing Settings and pressing Delete must NEVER route to Panel Editor or delete a key.
+        tracker.on_keyboard_enter(2);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Settings)
+        );
+        match tracker.keyboard_target(&open) {
+            Some(KeyboardInputTarget::Settings) => {
+                let _ = settings_view.handle_key_input(
+                    KeyCode::DELETE,
+                    false,
+                    false,
+                    None,
+                    &mut kb_state,
+                    &preset_store,
+                );
+            }
+            Some(KeyboardInputTarget::Editor) => {
+                let _ = editor_view.handle_key_input(
+                    KeyCode::DELETE,
+                    false,
+                    false,
+                    None,
+                    &mut kb_state,
+                    &panel_store,
+                );
+            }
+            None => {}
+        }
+        assert_eq!(
+            editor_view.editing_panel.keys.len(),
+            initial_key_count,
+            "Delete while Settings is focused must not delete a key in Panel Editor"
+        );
+        assert!(
+            !temp_root.join("panels").exists(),
+            "Panel Editor must not save a panel when Settings has focus"
+        );
+
+        // Moving focus to Panel Editor routes Delete to the editor and deletes the selected key.
+        tracker.on_keyboard_enter(3);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+        // Stale Leave for Settings (2) must not clobber active Editor (3) focus.
+        assert!(!tracker.on_keyboard_leave(&2));
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+        if tracker.keyboard_target(&open) == Some(KeyboardInputTarget::Editor) {
+            let action = editor_view.handle_key_input(
+                KeyCode::DELETE,
+                false,
+                false,
+                None,
+                &mut kb_state,
+                &panel_store,
+            );
+            assert_eq!(action, PanelEditorAction::PanelsChanged);
+        }
+        assert_eq!(editor_view.editing_panel.keys.len(), initial_key_count - 1);
+
+        // Leaving the focused Editor clears keyboard routing.
+        assert!(tracker.on_keyboard_leave(&3));
+        assert_eq!(tracker.keyboard_target(&open), None);
+    }
+
+    #[test]
+    fn keyboard_focus_clears_on_surface_close_and_ignores_stale_surface_ids() {
+        let mut open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        tracker.on_keyboard_enter(2);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Settings)
+        );
+
+        // Pure routing must return None if focused surface is no longer open (or replaced by a new ID).
+        open.settings = None;
+        assert_eq!(route_keyboard_input(Some(&2), &open), None);
+        open.settings = Some(20);
+        assert_eq!(route_keyboard_input(Some(&2), &open), None);
+
+        // Closing the focused surface explicitly clears focus.
+        assert!(tracker.on_surface_closed(&2));
+        assert_eq!(tracker.keyboard_target(&open), None);
+
+        // Closing a non-focused surface preserves focus on the other window.
+        tracker.on_keyboard_enter(3);
+        assert!(!tracker.on_surface_closed(&20));
+        open.settings = None;
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+    }
+
+    #[test]
+    fn touch_motion_and_up_route_by_touch_down_surface_and_clean_up_on_up_cancel_and_close() {
+        let mut open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        // Unknown surface touch-down is rejected and not tracked.
+        assert_eq!(tracker.on_touch_down(99, 999, &open), None);
+        assert_eq!(tracker.on_touch_motion(99, &open), None);
+        assert_eq!(tracker.on_touch_up(99, &open), None);
+
+        // Touch down on Settings while Editor and Keyboard are also open.
+        assert_eq!(
+            tracker.on_touch_down(10, 2, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+
+        // Concurrent touches on Editor and Keyboard route independently by touch ID.
+        assert_eq!(
+            tracker.on_touch_down(11, 3, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_down(12, 1, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(11, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Touch up clears only that touch ID and routes only to its touch-down surface.
+        assert_eq!(
+            tracker.on_touch_up(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(tracker.on_touch_motion(10, &open), None);
+        assert_eq!(tracker.on_touch_up(10, &open), None);
+        assert_eq!(
+            tracker.on_touch_motion(11, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Closing Editor clears only touches on Editor, preserving Keyboard touch 12.
+        tracker.on_surface_closed(&3);
+        open.editor = None;
+        assert_eq!(tracker.on_touch_motion(11, &open), None);
+        assert_eq!(tracker.on_touch_up(11, &open), None);
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Touch cancel clears all remaining active touches.
+        tracker.clear_touches();
+        assert_eq!(tracker.on_touch_motion(12, &open), None);
+        assert_eq!(tracker.on_touch_up(12, &open), None);
+    }
+}
