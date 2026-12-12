@@ -528,4 +528,268 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sddm_and_im_scripts_have_no_hardcoded_usr_paths() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let scripts = [
+            "packaging/deb/setup-sddm.sh",
+            "packaging/deb/wlboard-sddm-kwin",
+            "packaging/deb/wlboard-im",
+        ];
+        let forbidden = ["/usr/bin/wlboard", "/usr/share/wlboard", "/usr/lib/wlboard"];
+
+        for rel in scripts {
+            let path = workspace_root.join(rel);
+            let content = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            for needle in forbidden {
+                assert!(
+                    !content.contains(needle),
+                    "{rel} must derive prefix dynamically instead of hard-coding `{needle}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tarball_install_and_sddm_scripts_work_under_non_usr_prefixes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let root = std::env::temp_dir().join(format!(
+            "wlboard_prefix_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _cleanup = TempDirGuard(root.clone());
+
+        let tarball_dir = root.join("tarball");
+        fs::create_dir_all(&tarball_dir).expect("mkdir tarball");
+
+        // Stage a mock tarball matching packaging/build-packages.sh::build_tarball().
+        let mock_wlboard = tarball_dir.join("wlboard");
+        fs::write(&mock_wlboard, "#!/bin/sh\necho \"WLBOARD:$0:$*\"\n")
+            .expect("write mock wlboard");
+        fs::set_permissions(&mock_wlboard, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let copies = [
+            ("packaging/deb/wlboard-im", "wlboard-im"),
+            (
+                "packaging/deb/io.github.olekkut.wlboard.desktop",
+                "io.github.olekkut.wlboard.desktop",
+            ),
+            (
+                "packaging/deb/io.github.olekkut.wlboard-im.desktop",
+                "io.github.olekkut.wlboard-im.desktop",
+            ),
+            (
+                "assets/io.github.olekkut.wlboard.svg",
+                "io.github.olekkut.wlboard.svg",
+            ),
+            (
+                "packaging/deb/70-wlboard-uinput.rules",
+                "70-wlboard-uinput.rules",
+            ),
+            (
+                "packaging/common/wlboard-uinput.conf",
+                "wlboard-uinput.conf",
+            ),
+            ("packaging/deb/setup-uinput.sh", "setup-uinput.sh"),
+            ("packaging/deb/setup-sddm.sh", "setup-sddm.sh"),
+            ("packaging/deb/wlboard-sddm-kwin", "wlboard-sddm-kwin"),
+            ("LICENSE", "LICENSE"),
+            ("packaging/tarball/install.sh", "install.sh"),
+            ("packaging/tarball/uninstall.sh", "uninstall.sh"),
+        ];
+        for (src, dst) in copies {
+            fs::copy(workspace_root.join(src), tarball_dir.join(dst))
+                .unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
+        }
+
+        let fake_bin = root.join("fake-bin");
+        fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+        let fake_sudo = fake_bin.join("sudo");
+        fs::write(
+            &fake_sudo,
+            "#!/bin/sh\necho 'ERROR: test must not invoke sudo' >&2\nexit 99\n",
+        )
+        .expect("write fake sudo");
+        fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake sudo");
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+        // Sub-case A: install to /usr/local under a staging DESTDIR.
+        let stage_root = root.join("stage");
+        let install_usr_local = Command::new("sh")
+            .arg(tarball_dir.join("install.sh"))
+            .arg("--prefix=/usr/local")
+            .arg(format!("--destdir={}", stage_root.display()))
+            .output()
+            .expect("run install.sh /usr/local");
+        assert!(
+            install_usr_local.status.success(),
+            "install.sh for /usr/local failed: {}",
+            String::from_utf8_lossy(&install_usr_local.stderr)
+        );
+
+        let desktop = fs::read_to_string(
+            stage_root.join("usr/local/share/applications/io.github.olekkut.wlboard.desktop"),
+        )
+        .expect("read installed desktop");
+        assert!(desktop.contains("Exec=/usr/local/bin/wlboard --toggle"));
+        assert!(!desktop.contains("/usr/bin/wlboard"));
+
+        let im_desktop = fs::read_to_string(
+            stage_root.join("usr/local/share/applications/io.github.olekkut.wlboard-im.desktop"),
+        )
+        .expect("read installed im desktop");
+        assert!(im_desktop.contains("Exec=/usr/local/bin/wlboard-im"));
+        assert!(!im_desktop.contains("/usr/bin/wlboard-im"));
+
+        let staged_setup = stage_root.join("usr/local/share/wlboard/scripts/setup-sddm.sh");
+        let out = Command::new("bash")
+            .arg(&staged_setup)
+            .env("DESTDIR", &stage_root)
+            .env("PATH", &test_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run staged setup-sddm.sh");
+        assert!(
+            out.status.success(),
+            "setup-sddm.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let conf_path = stage_root.join("etc/sddm.conf.d/70-wlboard.conf");
+        let conf = fs::read_to_string(&conf_path).expect("read staged 70-wlboard.conf");
+        assert!(
+            conf.contains("CompositorCommand=/usr/local/share/wlboard/scripts/wlboard-sddm-kwin"),
+            "expected /usr/local CompositorCommand, got:\n{conf}"
+        );
+        assert!(
+            !conf.contains("/usr/share/wlboard"),
+            "staged /usr/local config must not reference /usr/share/wlboard:\n{conf}"
+        );
+
+        let rm_out = Command::new("bash")
+            .arg(&staged_setup)
+            .arg("--remove")
+            .env("DESTDIR", &stage_root)
+            .env("PATH", &test_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run staged setup-sddm.sh --remove");
+        assert!(rm_out.status.success(), "setup-sddm.sh --remove failed");
+        assert!(!conf_path.exists(), "70-wlboard.conf should be removed");
+
+        // Sub-case B: install to an arbitrary custom prefix and execute wlboard-im & wlboard-sddm-kwin.
+        let custom_prefix = root.join("custom-prefix");
+        let install_custom = Command::new("sh")
+            .arg(tarball_dir.join("install.sh"))
+            .arg(format!("--prefix={}", custom_prefix.display()))
+            .output()
+            .expect("run install.sh custom prefix");
+        assert!(
+            install_custom.status.success(),
+            "install.sh for custom prefix failed: {}",
+            String::from_utf8_lossy(&install_custom.stderr)
+        );
+
+        let im_out = Command::new(custom_prefix.join("bin/wlboard-im"))
+            .arg("--probe")
+            .output()
+            .expect("run installed wlboard-im");
+        assert!(im_out.status.success(), "wlboard-im failed");
+        let expected_im = format!(
+            "WLBOARD:{}:--input-method --probe",
+            custom_prefix.join("bin/wlboard").display()
+        );
+        assert_eq!(String::from_utf8_lossy(&im_out.stdout).trim(), expected_im);
+
+        let fake_kwin = fake_bin.join("kwin_wayland");
+        fs::write(&fake_kwin, "#!/bin/sh\necho \"KWIN:$*\"\n").expect("write mock kwin_wayland");
+        fs::set_permissions(&fake_kwin, fs::Permissions::from_mode(0o755)).expect("chmod kwin");
+        let kwin_out = Command::new(custom_prefix.join("share/wlboard/scripts/wlboard-sddm-kwin"))
+            .arg("--extra")
+            .env("PATH", &test_path)
+            .output()
+            .expect("run installed wlboard-sddm-kwin");
+        assert!(
+            kwin_out.status.success(),
+            "wlboard-sddm-kwin failed: {}",
+            String::from_utf8_lossy(&kwin_out.stderr)
+        );
+        let kwin_stdout = String::from_utf8_lossy(&kwin_out.stdout);
+        let expected_im_arg = format!(
+            "--inputmethod {}",
+            custom_prefix.join("bin/wlboard-im").display()
+        );
+        assert!(
+            kwin_stdout.contains(&expected_im_arg),
+            "wlboard-sddm-kwin must pass custom-prefix wlboard-im, got: {kwin_stdout}"
+        );
+        assert!(!kwin_stdout.contains("/usr/bin/wlboard-im"));
+
+        let etc_root = root.join("etc-root");
+        let custom_setup = custom_prefix.join("share/wlboard/scripts/setup-sddm.sh");
+        let custom_out = Command::new("bash")
+            .arg(&custom_setup)
+            .env("DESTDIR", &etc_root)
+            .env("PATH", &test_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run custom-prefix setup-sddm.sh");
+        assert!(custom_out.status.success());
+        let custom_conf_path = etc_root.join("etc/sddm.conf.d/70-wlboard.conf");
+        let custom_conf = fs::read_to_string(&custom_conf_path).expect("read custom conf");
+        assert!(custom_conf.contains(&format!(
+            "CompositorCommand={}",
+            custom_prefix
+                .join("share/wlboard/scripts/wlboard-sddm-kwin")
+                .display()
+        )));
+        let custom_rm = Command::new("bash")
+            .arg(&custom_setup)
+            .arg("--remove")
+            .env("DESTDIR", &etc_root)
+            .env("PATH", &test_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run custom-prefix setup-sddm.sh --remove");
+        assert!(custom_rm.status.success());
+        assert!(!custom_conf_path.exists());
+
+        let uninst = Command::new("sh")
+            .arg(tarball_dir.join("uninstall.sh"))
+            .arg(format!("--prefix={}", custom_prefix.display()))
+            .output()
+            .expect("run uninstall.sh");
+        assert!(
+            uninst.status.success(),
+            "uninstall.sh failed: {}",
+            String::from_utf8_lossy(&uninst.stderr)
+        );
+        assert!(!custom_prefix.join("bin/wlboard").exists());
+        assert!(
+            !custom_prefix
+                .join("share/wlboard/scripts/setup-sddm.sh")
+                .exists()
+        );
+    }
 }

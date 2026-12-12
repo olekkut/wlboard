@@ -1,3 +1,6 @@
 #!/bin/sh
 # Dedicated launcher for Wayland input-method mode (KDE Plasma Lockscreen & SDDM).
-exec /usr/bin/wlboard --input-method "$@"
+set -eu
+
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+exec "${SCRIPT_DIR}/wlboard" --input-method "$@"
