@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use wlboard_core::{KeyCode, LayoutDefinition};
+use wlboard_core::{KeyCode, LayoutDefinition, is_case_pair};
 
 /// Convert a single UTF-8 display string into an XKB keysym name (`UXXXX` or standard name).
 fn label_to_xkb_sym(label: &str) -> String {
@@ -112,6 +112,29 @@ xkb_types "wlboard_types" {
         level_name[Level1] = "Base";
         level_name[Level2] = "Caps";
     };
+    type "FOUR_LEVEL" {
+        modifiers = Shift+LevelThree;
+        map[Shift] = Level2;
+        map[LevelThree] = Level3;
+        map[Shift+LevelThree] = Level4;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+        level_name[Level3] = "AltGr";
+        level_name[Level4] = "AltGr+Shift";
+    };
+    type "FOUR_LEVEL_SEMIALPHABETIC" {
+        modifiers = Shift+Lock+LevelThree;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        map[LevelThree] = Level3;
+        map[Shift+LevelThree] = Level4;
+        map[Lock+LevelThree] = Level3;
+        map[Shift+Lock+LevelThree] = Level4;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+        level_name[Level3] = "AltGr";
+        level_name[Level4] = "AltGr+Shift";
+    };
     type "FOUR_LEVEL_ALPHABETIC" {
         modifiers = Shift+Lock+LevelThree;
         map[Shift] = Level2;
@@ -119,6 +142,7 @@ xkb_types "wlboard_types" {
         map[LevelThree] = Level3;
         map[Shift+LevelThree] = Level4;
         map[Lock+LevelThree] = Level4;
+        map[Shift+Lock+LevelThree] = Level3;
         level_name[Level1] = "Base";
         level_name[Level2] = "Shift";
         level_name[Level3] = "AltGr";
@@ -215,26 +239,37 @@ xkb_symbols "wlboard_symbols" {
         let altgr_override = layout.altgr.get(&key.code);
         let l1 = label_to_xkb_sym(&key.normal);
         let l2 = label_to_xkb_sym(&key.shift);
-        let l3 = key
+        let altgr_raw = key
             .altgr
             .as_deref()
-            .or_else(|| altgr_override.map(|p| p.normal.as_str()))
-            .map(label_to_xkb_sym);
-        let l4 = key
+            .or_else(|| altgr_override.map(|p| p.normal.as_str()));
+        let altgr_shift_raw = key
             .altgr_shift
             .as_deref()
-            .or_else(|| altgr_override.map(|p| p.shift.as_str()))
-            .map(label_to_xkb_sym);
+            .or_else(|| altgr_override.map(|p| p.shift.as_str()));
+        let base_cased = is_case_pair(&key.normal, &key.shift);
 
-        if let Some(a3) = l3 {
-            let a4 = l4.unwrap_or_else(|| a3.clone());
+        if let Some(raw_l3) = altgr_raw {
+            let a3 = label_to_xkb_sym(raw_l3);
+            let a4 = altgr_shift_raw
+                .map(label_to_xkb_sym)
+                .unwrap_or_else(|| a3.clone());
+            let altgr_cased = altgr_shift_raw.is_some_and(|raw_l4| is_case_pair(raw_l3, raw_l4));
+            let ktype = match (base_cased, altgr_cased) {
+                (true, true) => "FOUR_LEVEL_ALPHABETIC",
+                (true, false) => "FOUR_LEVEL_SEMIALPHABETIC",
+                (false, _) => "FOUR_LEVEL",
+            };
             let _ = writeln!(
                 out,
-                "    key {tag} {{ type = \"FOUR_LEVEL_ALPHABETIC\", [ {l1}, {l2}, {a3}, {a4} ] }};"
+                "    key {tag} {{ type = \"{ktype}\", [ {l1}, {l2}, {a3}, {a4} ] }};"
             );
         } else {
-            let is_alpha = key.normal.chars().next().is_some_and(|c| c.is_alphabetic());
-            let ktype = if is_alpha { "ALPHABETIC" } else { "TWO_LEVEL" };
+            let ktype = if base_cased {
+                "ALPHABETIC"
+            } else {
+                "TWO_LEVEL"
+            };
             let _ = writeln!(
                 out,
                 "    key {tag} {{ type = \"{ktype}\", [ {l1}, {l2} ] }};"
@@ -478,6 +513,49 @@ mod tests {
         }
 
         assert!(symbols_section.contains("modifier_map Mod2"));
+    }
+
+    #[test]
+    fn xkb_keymap_uses_two_level_for_caseless_and_non_case_paired_keys() {
+        let reg = LayoutRegistry::new();
+
+        let key_line = |layout: &str, tag: &str| -> String {
+            let keymap = build_xkb_keymap(reg.get(layout));
+            let symbols_start = keymap.find("xkb_symbols").expect("xkb_symbols");
+            keymap[symbols_start..]
+                .lines()
+                .find(|l| l.contains(&format!("key {tag}")))
+                .unwrap_or_else(|| panic!("missing key {tag} in {layout}"))
+                .to_owned()
+        };
+
+        // Caseless scripts and non-case-paired keys must NOT be ALPHABETIC (CapsLock-sensitive).
+        assert!(
+            key_line("ar", "<AD01>").contains("\"TWO_LEVEL\""),
+            "Arabic KEY_Q must be TWO_LEVEL, got: {}",
+            key_line("ar", "<AD01>")
+        );
+        assert!(
+            key_line("he", "<AD03>").contains("\"FOUR_LEVEL\""),
+            "Hebrew KEY_E (with AltGr €) must be FOUR_LEVEL, got: {}",
+            key_line("he", "<AD03>")
+        );
+        assert!(
+            key_line("he", "<AD04>").contains("\"TWO_LEVEL\""),
+            "Hebrew KEY_R must be TWO_LEVEL, got: {}",
+            key_line("he", "<AD04>")
+        );
+        assert!(
+            key_line("fr", "<AC11>").contains("\"TWO_LEVEL\""),
+            "French ù/% must be TWO_LEVEL, got: {}",
+            key_line("fr", "<AC11>")
+        );
+
+        // True case pairs must stay ALPHABETIC (or FOUR_LEVEL_ALPHABETIC / FOUR_LEVEL_SEMIALPHABETIC).
+        assert!(key_line("en", "<AC01>").contains("\"ALPHABETIC\""));
+        assert!(key_line("uk", "<AC01>").contains("\"ALPHABETIC\""));
+        assert!(key_line("pl", "<AC01>").contains("\"FOUR_LEVEL_ALPHABETIC\""));
+        assert!(key_line("de", "<AD01>").contains("\"FOUR_LEVEL_SEMIALPHABETIC\""));
     }
 
     #[test]

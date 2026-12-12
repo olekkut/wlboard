@@ -203,7 +203,7 @@ impl ResolvedGridKey {
                     .clone()
                     .or_else(|| altgr_override.map(|p| p.shift.clone()));
                 has_altgr = altgr.is_some();
-                is_alphabetic = normal.chars().next().is_some_and(char::is_alphabetic);
+                is_alphabetic = crate::layout::is_case_pair(&normal, &shift);
             }
         }
 
@@ -226,15 +226,21 @@ impl ResolvedGridKey {
         uppercase: bool,
         altgr: bool,
     ) -> (&str, Option<&str>) {
-        if altgr && self.has_altgr {
-            if (shift || (self.is_alphabetic && uppercase))
-                && let Some(ref s) = self.altgr_shift
-            {
-                return (s.as_str(), Some(self.normal.as_str()));
+        if altgr
+            && self.has_altgr
+            && let Some(ref a) = self.altgr
+        {
+            if let Some(ref s) = self.altgr_shift {
+                let use_altgr_shift = if crate::layout::is_case_pair(a, s) {
+                    uppercase
+                } else {
+                    shift
+                };
+                if use_altgr_shift {
+                    return (s.as_str(), Some(self.normal.as_str()));
+                }
             }
-            if let Some(ref a) = self.altgr {
-                return (a.as_str(), Some(self.normal.as_str()));
-            }
+            return (a.as_str(), Some(self.normal.as_str()));
         }
 
         if self.is_alphabetic {
@@ -1898,5 +1904,70 @@ mod tests {
             assert!(!store.has_override(id));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capslock_only_applies_to_case_paired_keys_across_scripts() {
+        let reg = LayoutRegistry::new();
+        let resolve = |layout_code: &str, id: &str, kc: KeyCode| {
+            let layout = reg.get(layout_code);
+            let spec = layout_key(id, 0.0, 0.0, 1.0, 1.0, kc);
+            ResolvedGridKey::resolve(spec, layout)
+        };
+
+        // Arabic (caseless script): CapsLock must not emit shift glyph, Shift/Caps+Shift still do.
+        let ar_q = resolve("ar", "KEY_Q", KeyCode::Q);
+        assert_eq!(ar_q.display_labels(false, false, false).0, "ض");
+        assert_eq!(ar_q.display_labels(false, true, false).0, "ض");
+        assert_eq!(ar_q.display_labels(true, true, false).0, "َ");
+        assert_eq!(ar_q.display_labels(true, false, false).0, "َ");
+
+        // Hebrew (caseless script): CapsLock must not turn Hebrew letter into Latin shift glyph.
+        let he_e = resolve("he", "KEY_E", KeyCode::E);
+        assert_eq!(he_e.display_labels(false, false, false).0, "ק");
+        assert_eq!(he_e.display_labels(false, true, false).0, "ק");
+        assert_eq!(he_e.display_labels(true, true, false).0, "E");
+        assert_eq!(he_e.display_labels(true, false, false).0, "E");
+
+        // French 'ù' -> '%' (non-case-paired): CapsLock stays 'ù', Shift and Caps+Shift give '%'.
+        let fr_ugrave = resolve("fr", "KEY_APOSTROPHE", KeyCode::APOSTROPHE);
+        assert_eq!(fr_ugrave.display_labels(false, false, false).0, "ù");
+        assert_eq!(fr_ugrave.display_labels(false, true, false).0, "ù");
+        assert_eq!(fr_ugrave.display_labels(true, true, false).0, "%");
+        assert_eq!(fr_ugrave.display_labels(true, false, false).0, "%");
+
+        // French 'a'/'A', German 'ä'/'Ä', Ukrainian Cyrillic 'ф'/'Ф': CapsLock XOR Shift applies.
+        for (code, id, kc, lower, upper) in [
+            ("fr", "KEY_Q", KeyCode::Q, "a", "A"),
+            ("de", "KEY_APOSTROPHE", KeyCode::APOSTROPHE, "ä", "Ä"),
+            ("uk", "KEY_A", KeyCode::A, "ф", "Ф"),
+        ] {
+            let key = resolve(code, id, kc);
+            assert_eq!(key.display_labels(false, false, false).0, lower);
+            assert_eq!(key.display_labels(false, true, false).0, upper);
+            assert_eq!(key.display_labels(true, true, false).0, upper);
+            assert_eq!(key.display_labels(true, false, false).0, lower);
+        }
+
+        // Polish AltGr case pair ('ą'/'Ą'): CapsLock XOR Shift applies on AltGr too.
+        let pl_a = resolve("pl", "KEY_A", KeyCode::A);
+        assert_eq!(pl_a.display_labels(false, false, true).0, "ą");
+        assert_eq!(pl_a.display_labels(false, true, true).0, "Ą");
+        assert_eq!(pl_a.display_labels(true, true, true).0, "Ą");
+        assert_eq!(pl_a.display_labels(true, false, true).0, "ą");
+
+        // KeySpec::display_labels (layout.rs) must follow the same rule.
+        let fr_rows = reg.build_rows(
+            "fr",
+            crate::layout::KeyboardStyle::Standard,
+            crate::layout::CompactPage::Letters,
+        );
+        let fr_ugrave_spec = fr_rows
+            .iter()
+            .flatten()
+            .find(|k| k.id == "KEY_APOSTROPHE")
+            .expect("French ù key");
+        assert_eq!(fr_ugrave_spec.display_labels(false, true, false).0, "ù");
+        assert_eq!(fr_ugrave_spec.display_labels(true, false, false).0, "%");
     }
 }

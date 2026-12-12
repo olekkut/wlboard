@@ -97,6 +97,16 @@ pub enum KeyAction {
     ToggleCompactPage,
 }
 
+/// True when `shift` is the distinct uppercase equivalent of `normal` (e.g. `a`/`A`, `ä`/`Ä`, `а`/`А`),
+/// meaning CapsLock should toggle between `normal` and `shift`.
+///
+/// Excludes caseless scripts (Arabic, Hebrew), non-uppercase shift pairs (French `ù`/`%`,
+/// Italian `è`/`é`), digits, and punctuation.
+#[must_use]
+pub fn is_case_pair(normal: &str, shift: &str) -> bool {
+    !normal.is_empty() && normal != shift && shift == normal.to_uppercase()
+}
+
 /// A single keycap ready for layout geometry tiling and rendering.
 #[derive(Debug, Clone)]
 pub struct KeySpec {
@@ -124,15 +134,17 @@ impl KeySpec {
         uppercase: bool,
         altgr: bool,
     ) -> (&str, Option<&str>) {
-        if altgr && self.has_altgr {
-            if (shift || (self.is_alphabetic && uppercase))
-                && let Some(ref s) = self.altgr_shift
-            {
-                return (s.as_str(), Some(self.normal.as_str()));
+        if altgr
+            && self.has_altgr
+            && let Some(ref a) = self.altgr
+        {
+            if let Some(ref s) = self.altgr_shift {
+                let use_altgr_shift = if is_case_pair(a, s) { uppercase } else { shift };
+                if use_altgr_shift {
+                    return (s.as_str(), Some(self.normal.as_str()));
+                }
             }
-            if let Some(ref a) = self.altgr {
-                return (a.as_str(), Some(self.normal.as_str()));
-            }
+            return (a.as_str(), Some(self.normal.as_str()));
         }
 
         if self.is_alphabetic {
@@ -163,7 +175,7 @@ impl KeySpec {
             .clone()
             .or_else(|| altgr_override.map(|p| p.shift.clone()));
         let has_altgr = altgr.is_some();
-        let is_alphabetic = def.normal.chars().next().is_some_and(|c| c.is_alphabetic());
+        let is_alphabetic = is_case_pair(&def.normal, &def.shift);
         Self {
             id: def.code.clone(),
             action: KeyAction::Key(code),

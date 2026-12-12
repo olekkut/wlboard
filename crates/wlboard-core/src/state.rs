@@ -871,4 +871,53 @@ mod tests {
             crate::ModifierLevel::Locked
         );
     }
+
+    #[test]
+    fn input_method_mode_capslock_respects_case_pairs_for_arabic_hebrew_french_and_latin() {
+        let pstore = PresetStore::with_dir(std::env::temp_dir().join("wlboard_state_b11_empty"));
+        let panstore = PanelStore::with_dir(std::env::temp_dir().join("wlboard_panels_b11_empty"));
+        let mut state = KeyboardState::new(AppConfig::default(), &pstore, &panstore);
+        state.input_method_mode = true;
+
+        let t0 = Instant::now();
+        // Turn CapsLock ON
+        state
+            .modifiers
+            .end_hold(ModifierKind::CapsLock, false, true, t0);
+        assert!(state.modifiers.is_active(ModifierKind::CapsLock));
+
+        let tap_key = |state: &mut KeyboardState, layout: &str, key_id: &str| -> String {
+            state.set_layout(layout);
+            let (_, keys) = state.active_resolved_keys();
+            let key = keys
+                .iter()
+                .find(|k| k.grid.id == key_id)
+                .unwrap_or_else(|| panic!("{key_id} missing in {layout}"))
+                .clone();
+            let cmds = state.press_grid_key(ContactId::Pointer, &key, false);
+            let _ = state.release_contact(ContactId::Pointer, t0);
+            cmds.into_iter()
+                .find_map(|c| match c {
+                    InputCommand::TypeText(s) => Some(s),
+                    _ => None,
+                })
+                .expect("expected TypeText in IM mode")
+        };
+
+        // CapsLock ON alone: Arabic, Hebrew, French 'ù' stay unshifted; Latin 'a' uppercases.
+        assert_eq!(tap_key(&mut state, "ar", "KEY_Q"), "ض");
+        assert_eq!(tap_key(&mut state, "he", "KEY_E"), "ק");
+        assert_eq!(tap_key(&mut state, "fr", "KEY_APOSTROPHE"), "ù");
+        assert_eq!(tap_key(&mut state, "en", "KEY_A"), "A");
+
+        // CapsLock ON + Shift: Arabic & French 'ù' emit shift glyph; Latin 'a' inverts to lowercase.
+        latch_one_shot(&mut state, ModifierKind::Shift, t0);
+        assert_eq!(tap_key(&mut state, "ar", "KEY_Q"), "َ");
+
+        latch_one_shot(&mut state, ModifierKind::Shift, t0);
+        assert_eq!(tap_key(&mut state, "fr", "KEY_APOSTROPHE"), "%");
+
+        latch_one_shot(&mut state, ModifierKind::Shift, t0);
+        assert_eq!(tap_key(&mut state, "en", "KEY_A"), "a");
+    }
 }

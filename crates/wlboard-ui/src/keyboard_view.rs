@@ -692,11 +692,13 @@ impl KeyboardViewLayout {
             let (base_ratio, cat_font_scale) = match spec.role {
                 KeyRole::Character => {
                     let base = if is_compact { 0.44 } else { 0.38 };
-                    let r = if is_rtl && resolved.is_alphabetic {
-                        base * 1.24
-                    } else {
-                        base
-                    };
+                    let is_rtl_letter = is_rtl
+                        && resolved
+                            .normal
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_alphabetic);
+                    let r = if is_rtl_letter { base * 1.24 } else { base };
                     (r, letter_scale)
                 }
                 KeyRole::Space => (0.28, mod_scale),
