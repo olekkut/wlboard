@@ -37,11 +37,19 @@ EOF
 done
 
 case "$PREFIX" in
-    /) ;;
-    */) PREFIX="${PREFIX%/}" ;;
+    /)
+        PREFIX_JOIN=""
+        ;;
+    */)
+        PREFIX="${PREFIX%/}"
+        PREFIX_JOIN="${PREFIX}"
+        ;;
+    *)
+        PREFIX_JOIN="${PREFIX}"
+        ;;
 esac
 
-TARGET_ROOT="${DESTDIR}${PREFIX}"
+TARGET_ROOT="${DESTDIR}${PREFIX_JOIN}"
 
 rm -f \
     "${TARGET_ROOT}/bin/wlboard" \
@@ -88,4 +96,4 @@ if [ -z "$DESTDIR" ]; then
     fi
 fi
 
-echo "Uninstalled wlboard from ${TARGET_ROOT}"
+echo "Uninstalled wlboard from ${DESTDIR}${PREFIX}"

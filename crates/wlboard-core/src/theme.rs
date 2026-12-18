@@ -28,23 +28,21 @@ impl Color {
         Self { a, ..self }
     }
 
-    /// Parse `#RRGGBB` or `RRGGBB` hex string.
+    /// Parse `#RRGGBB`, `RRGGBB`, `#RRGGBBAA`, or `RRGGBBAA` hex string.
     #[must_use]
     pub fn from_hex(input: &str) -> Option<Self> {
         let s = input.trim().trim_start_matches('#');
-        if s.len() == 6 {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-            Some(Self::rgb(r, g, b))
-        } else if s.len() == 8 {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        if !s.is_ascii() || !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        if s.len() == 8 {
             let a = u8::from_str_radix(&s[6..8], 16).ok()?;
             Some(Self::rgba(r, g, b, a))
         } else {
-            None
+            Some(Self::rgb(r, g, b))
         }
     }
 
@@ -317,6 +315,7 @@ impl ColorSlot {
 
 /// The 7 editable theme colors stored in config and user presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeColors {
     pub window_bg: Color,
     pub key_bg: Color,
@@ -360,12 +359,9 @@ impl ThemeColors {
     }
 }
 
-fn default_scale_one() -> f32 {
-    1.0
-}
-
 /// Complete visual appearance configuration (also saved inside User Presets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceSettings {
     pub base: ThemeBase,
     pub colors: ThemeColors,
@@ -373,15 +369,10 @@ pub struct AppearanceSettings {
     pub key_border_width: f32,
     pub opacity: f32,
     pub font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub letter_font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub sub_label_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub modifier_font_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub media_icon_scale: f32,
-    #[serde(default = "default_scale_one")]
     pub key_icon_scale: f32,
     pub font_weight: u16,
     pub corner_radius: f32,
@@ -562,5 +553,69 @@ mod tests {
         assert!((i16::from(cobalt.r) - i16::from(rebuilt.r)).abs() <= 1);
         assert!((i16::from(cobalt.g) - i16::from(rebuilt.g)).abs() <= 1);
         assert!((i16::from(cobalt.b) - i16::from(rebuilt.b)).abs() <= 1);
+    }
+
+    #[test]
+    fn from_hex_rejects_non_ascii_without_panicking() {
+        // Multi-byte UTF-8 strings whose byte lengths hit 6 or 8 (and non-6/8 edge cases)
+        // must return None instead of panicking on invalid UTF-8 slice boundaries.
+        let invalid_inputs = [
+            "€€",      // 6 UTF-8 bytes
+            "#€€",     // 7 bytes total, 6 after '#'
+            "#€€€",    // 10 bytes total, 9 after '#'
+            "€€a",     // 7 UTF-8 bytes
+            "€€ab",    // 8 UTF-8 bytes
+            "#€€ab",   // 8 UTF-8 bytes after '#'
+            "ab€€",    // 8 UTF-8 bytes, splits inside second slice
+            "abcdeéa", // 8 UTF-8 bytes, splits inside third slice
+            "🔥🔥",    // 8 UTF-8 bytes (two 4-byte chars)
+            "#🔥🔥",   // 8 UTF-8 bytes after '#'
+            "+1+2+3",  // ASCII non-hex signs must also be rejected
+        ];
+
+        for input in invalid_inputs {
+            assert_eq!(
+                Color::from_hex(input),
+                None,
+                "expected None for invalid hex input {input:?}"
+            );
+        }
+
+        assert_eq!(
+            Color::from_hex("2f81f7"),
+            Some(Color::rgb(0x2F, 0x81, 0xF7))
+        );
+        assert_eq!(
+            Color::from_hex("  #2F81F780  "),
+            Some(Color::rgba(0x2F, 0x81, 0xF7, 0x80))
+        );
+    }
+
+    #[test]
+    fn partial_appearance_and_theme_colors_json_use_defaults_for_missing_fields() {
+        let partial_json = r#"{
+            "base": "frost_light",
+            "opacity": 0.8,
+            "colors": {
+                "accent": { "r": 1, "g": 2, "b": 3, "a": 255 }
+            }
+        }"#;
+
+        let parsed: AppearanceSettings =
+            serde_json::from_str(partial_json).expect("partial appearance JSON should deserialize");
+        let defaults = AppearanceSettings::default();
+        let default_colors = ThemeColors::default();
+
+        assert_eq!(parsed.base, ThemeBase::FrostLight);
+        assert!((parsed.opacity - 0.8).abs() < f32::EPSILON);
+        assert!((parsed.outline_width - defaults.outline_width).abs() < f32::EPSILON);
+        assert!((parsed.letter_font_scale - defaults.letter_font_scale).abs() < f32::EPSILON);
+        assert_eq!(parsed.font_weight, defaults.font_weight);
+        assert_eq!(parsed.keycap_shadow, defaults.keycap_shadow);
+
+        assert_eq!(parsed.colors.accent, Color::rgb(1, 2, 3));
+        assert_eq!(parsed.colors.window_bg, default_colors.window_bg);
+        assert_eq!(parsed.colors.key_bg, default_colors.key_bg);
+        assert_eq!(parsed.colors.window_outline, default_colors.window_outline);
     }
 }

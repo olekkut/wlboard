@@ -143,11 +143,11 @@ pub fn detect_resize_edge(
 /// Compute a clamped move position inside output bounds (keeping at least 80 px visible).
 #[must_use]
 pub fn clamp_move(geom: WindowGeometry, dx: i32, dy: i32, bounds: OutputBounds) -> WindowGeometry {
-    let max_x = (bounds.width as i32 - 80).max(0);
-    let max_y = (bounds.height as i32 - 60).max(0);
+    let max_x = bounds.width.saturating_sub(80).min(i32::MAX as u32) as i32;
+    let max_y = bounds.height.saturating_sub(60).min(i32::MAX as u32) as i32;
     let mut next = geom;
-    next.x = (geom.x + dx).clamp(0, max_x);
-    next.y = (geom.y + dy).clamp(0, max_y);
+    next.x = geom.x.saturating_add(dx).clamp(0, max_x);
+    next.y = geom.y.saturating_add(dy).clamp(0, max_y);
     next
 }
 
@@ -160,54 +160,66 @@ pub fn apply_resize(
     dy: i32,
     bounds: OutputBounds,
 ) -> WindowGeometry {
-    let max_w = bounds.width.max(MIN_WINDOW_WIDTH) as i32;
-    let max_h = bounds.height.max(MIN_WINDOW_HEIGHT) as i32;
+    let min_w = MIN_WINDOW_WIDTH as i32;
+    let min_h = MIN_WINDOW_HEIGHT as i32;
+    let max_w = bounds.width.clamp(MIN_WINDOW_WIDTH, i32::MAX as u32) as i32;
+    let max_h = bounds.height.clamp(MIN_WINDOW_HEIGHT, i32::MAX as u32) as i32;
 
     let mut left = geom.x;
     let mut top = geom.y;
-    let mut right = geom.x + geom.width as i32;
-    let mut bottom = geom.y + geom.height as i32;
+    let mut right = geom
+        .x
+        .saturating_add(geom.width.min(i32::MAX as u32) as i32);
+    let mut bottom = geom
+        .y
+        .saturating_add(geom.height.min(i32::MAX as u32) as i32);
 
     match edge {
-        ResizeEdge::East => right += dx,
-        ResizeEdge::South => bottom += dy,
+        ResizeEdge::East => right = right.saturating_add(dx),
+        ResizeEdge::South => bottom = bottom.saturating_add(dy),
         ResizeEdge::SouthEast => {
-            right += dx;
-            bottom += dy;
+            right = right.saturating_add(dx);
+            bottom = bottom.saturating_add(dy);
         }
-        ResizeEdge::West => left += dx,
-        ResizeEdge::North => top += dy,
+        ResizeEdge::West => left = left.saturating_add(dx),
+        ResizeEdge::North => top = top.saturating_add(dy),
         ResizeEdge::NorthWest => {
-            left += dx;
-            top += dy;
+            left = left.saturating_add(dx);
+            top = top.saturating_add(dy);
         }
         ResizeEdge::NorthEast => {
-            right += dx;
-            top += dy;
+            right = right.saturating_add(dx);
+            top = top.saturating_add(dy);
         }
         ResizeEdge::SouthWest => {
-            left += dx;
-            bottom += dy;
+            left = left.saturating_add(dx);
+            bottom = bottom.saturating_add(dy);
         }
     }
 
     if edge.moves_left() {
-        left = left.clamp(0, right - MIN_WINDOW_WIDTH as i32);
+        let max_left = right.saturating_sub(min_w).max(0);
+        left = left.clamp(0, max_left);
     } else {
-        right = right.clamp(left + MIN_WINDOW_WIDTH as i32, max_w);
+        let min_right = left.saturating_add(min_w);
+        let max_right = max_w.max(min_right);
+        right = right.clamp(min_right, max_right);
     }
 
     if edge.moves_top() {
-        top = top.clamp(0, bottom - MIN_WINDOW_HEIGHT as i32);
+        let max_top = bottom.saturating_sub(min_h).max(0);
+        top = top.clamp(0, max_top);
     } else {
-        bottom = bottom.clamp(top + MIN_WINDOW_HEIGHT as i32, max_h);
+        let min_bottom = top.saturating_add(min_h);
+        let max_bottom = max_h.max(min_bottom);
+        bottom = bottom.clamp(min_bottom, max_bottom);
     }
 
     WindowGeometry {
         x: left,
         y: top,
-        width: (right - left).clamp(MIN_WINDOW_WIDTH as i32, max_w) as u32,
-        height: (bottom - top).clamp(MIN_WINDOW_HEIGHT as i32, max_h) as u32,
+        width: right.saturating_sub(left).clamp(min_w, max_w) as u32,
+        height: bottom.saturating_sub(top).clamp(min_h, max_h) as u32,
     }
 }
 
@@ -344,6 +356,140 @@ mod tests {
         let moved_west = apply_resize(start, ResizeEdge::West, -300, 0, bounds);
         assert_eq!(moved_west.x, 0);
         assert_eq!(moved_west.width, 1000);
+    }
+
+    #[test]
+    fn resize_near_right_and_bottom_edges_does_not_panic() {
+        let bounds = OutputBounds {
+            width: 1920,
+            height: 1080,
+        };
+        // Position reachable via clamp_move where x + MIN_WINDOW_WIDTH > bounds.width
+        // and y + MIN_WINDOW_HEIGHT > bounds.height.
+        let near_edge = clamp_move(
+            WindowGeometry {
+                x: 200,
+                y: 500,
+                width: 800,
+                height: 300,
+            },
+            1500,
+            480,
+            bounds,
+        );
+        assert_eq!(near_edge.x, 1700);
+        assert_eq!(near_edge.y, 980);
+
+        let all_edges = [
+            ResizeEdge::North,
+            ResizeEdge::South,
+            ResizeEdge::East,
+            ResizeEdge::West,
+            ResizeEdge::NorthEast,
+            ResizeEdge::NorthWest,
+            ResizeEdge::SouthEast,
+            ResizeEdge::SouthWest,
+        ];
+
+        for edge in all_edges {
+            for (dx, dy) in [(50, 50), (-50, -50), (0, 0)] {
+                let resized = apply_resize(near_edge, edge, dx, dy, bounds);
+                assert!(resized.width >= MIN_WINDOW_WIDTH);
+                assert!(resized.width <= bounds.width);
+                assert!(resized.height >= MIN_WINDOW_HEIGHT);
+                assert!(resized.height <= bounds.height);
+            }
+        }
+
+        let se = apply_resize(near_edge, ResizeEdge::SouthEast, 50, 50, bounds);
+        assert_eq!(se.x, near_edge.x);
+        assert_eq!(se.y, near_edge.y);
+        assert_eq!(se.width, MIN_WINDOW_WIDTH);
+        assert_eq!(se.height, MIN_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn resize_window_larger_than_output_bounds_does_not_panic() {
+        let cases = [
+            (
+                OutputBounds {
+                    width: 800,
+                    height: 600,
+                },
+                WindowGeometry {
+                    x: 500,
+                    y: 480,
+                    width: 1200,
+                    height: 900,
+                },
+            ),
+            (
+                OutputBounds {
+                    width: 300,
+                    height: 120,
+                },
+                WindowGeometry {
+                    x: 100,
+                    y: 80,
+                    width: 800,
+                    height: 300,
+                },
+            ),
+        ];
+
+        let all_edges = [
+            ResizeEdge::North,
+            ResizeEdge::South,
+            ResizeEdge::East,
+            ResizeEdge::West,
+            ResizeEdge::NorthEast,
+            ResizeEdge::NorthWest,
+            ResizeEdge::SouthEast,
+            ResizeEdge::SouthWest,
+        ];
+
+        for (bounds, geom) in cases {
+            let max_w = bounds.width.max(MIN_WINDOW_WIDTH);
+            let max_h = bounds.height.max(MIN_WINDOW_HEIGHT);
+            for edge in all_edges {
+                let resized = apply_resize(geom, edge, 40, -40, bounds);
+                assert!(resized.width >= MIN_WINDOW_WIDTH && resized.width <= max_w);
+                assert!(resized.height >= MIN_WINDOW_HEIGHT && resized.height <= max_h);
+            }
+        }
+    }
+
+    #[test]
+    fn resize_left_or_top_when_right_or_bottom_below_minimum_does_not_panic() {
+        let bounds = OutputBounds {
+            width: 1920,
+            height: 1080,
+        };
+        // Right edge (200) < MIN_WINDOW_WIDTH (420) and bottom edge (70) < MIN_WINDOW_HEIGHT (180).
+        let off_origin = WindowGeometry {
+            x: -100,
+            y: -50,
+            width: 300,
+            height: 120,
+        };
+
+        for edge in [
+            ResizeEdge::West,
+            ResizeEdge::North,
+            ResizeEdge::NorthWest,
+            ResizeEdge::SouthWest,
+            ResizeEdge::NorthEast,
+        ] {
+            let resized = apply_resize(off_origin, edge, -20, 20, bounds);
+            if edge.moves_left() {
+                assert_eq!(resized.x, 0);
+            }
+            if edge.moves_top() {
+                assert_eq!(resized.y, 0);
+            }
+            assert!(resized.width >= MIN_WINDOW_WIDTH);
+            assert!(resized.height >= MIN_WINDOW_HEIGHT);
+        }
     }
 
     #[test]

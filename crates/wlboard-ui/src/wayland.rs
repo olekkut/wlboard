@@ -5,11 +5,16 @@
 //! - Built-in themed `xdg_toplevel` **Customize wlboard** Settings window (draggable + 8-edge resizable)
 //! - Built-in themed 3-pane `xdg_toplevel` **Panel Editor** window (`960×590` draggable + 8-edge resizable)
 //! - True `wl_touch` multi-touch + `wl_pointer` + raw `wl_keyboard`
+//!
+//! Shared application state and transition logic live in [`crate::app_core::AppCore`].
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use calloop::channel::{self, Channel};
 use calloop::generic::Generic;
@@ -42,7 +47,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tiny_skia::Pixmap;
 use tracing::{debug, info, warn};
-use wayland_client::backend::ObjectData;
+use wayland_client::backend::{ObjectData, ObjectId};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
@@ -59,33 +64,27 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 use wlboard_core::{
-    AppConfig, ContactId, GridKeyAction, KeyCode, KeyRole, KeyboardState, KeyboardStyle,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, OutputBounds, PanelStore, Point, PresetStore, ResizeEdge,
-    WindowGeometry, apply_resize, clamp_move,
+    AppConfig, ContactId, InputCommand, KeyCode, LayoutDefinition, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH, OutputBounds, Point, ResizeEdge, WindowGeometry, apply_resize, clamp_move,
 };
 use wlboard_platform::{
-    InputManager, PlatformEvent, PlatformHandle, TrayState, disable_kde_lockscreen_mouse_override,
-    disable_kde_lockscreen_support, enable_kde_lockscreen_support, is_lockscreen_or_greeter_active,
-    open_directory_in_file_manager,
+    ActiveKeymap, InputManager, PlatformEvent, PlatformHandle,
+    disable_kde_lockscreen_mouse_override, disable_kde_lockscreen_support,
+    enable_kde_lockscreen_support, is_lockscreen_or_greeter_active, open_directory_in_file_manager,
 };
 
+use crate::app_core::{
+    AppCore, AppEffect, KdeLockscreenAction, KeyboardHitContext, OpenWindows, PlatformBackend,
+    SddmAction, SurfaceTarget, TraySnapshot, execute_effects,
+};
 use crate::canvas::{UiRenderer, copy_pixmap_offset_to_argb8888, copy_pixmap_to_wayland_argb8888};
 use crate::clipboard::ClipboardBridge;
 use crate::keyboard_view::{KeyboardHit, KeyboardViewLayout};
-use crate::panel_editor::{
-    PANEL_EDITOR_DEFAULT_HEIGHT, PANEL_EDITOR_DEFAULT_WIDTH, PanelEditorAction, PanelEditorView,
-};
-use crate::settings_view::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SettingsAction, SettingsView,
-};
+use crate::text_field::KeyText;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const TOPLEVEL_RESIZE_BORDER: f32 = 7.0;
-
-const REPEAT_INITIAL_DELAY: Duration = Duration::from_millis(420);
-const REPEAT_INTERVAL: Duration = Duration::from_millis(55);
-const WATCHDOG_CHECK_DELAY: Duration = Duration::from_millis(400);
 
 /// Typed error from `run_wayland_app` enabling seamless XWayland/X11 auto-fallback.
 #[derive(Debug)]
@@ -138,12 +137,6 @@ enum KeyboardDragMode {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RepeatState {
-    keycode: KeyCode,
-    next_fire: Instant,
-}
-
 enum KeyboardSurfaceKind {
     Layer(LayerSurface),
     InputPanel {
@@ -176,7 +169,129 @@ struct ToplevelSurfaceState {
     dirty: bool,
 }
 
-struct WlboardRuntime {
+/// Logical window eligible to receive physical `wl_keyboard` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardInputTarget {
+    Settings,
+    Editor,
+}
+
+/// Snapshot of currently open Wayland surfaces, keyed by surface ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenSurfaces<Id> {
+    keyboard: Option<Id>,
+    settings: Option<Id>,
+    editor: Option<Id>,
+}
+
+fn classify_surface<Id: PartialEq>(surface: &Id, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+    if open.keyboard.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Keyboard)
+    } else if open.settings.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Settings)
+    } else if open.editor.as_ref() == Some(surface) {
+        Some(SurfaceTarget::Editor)
+    } else {
+        None
+    }
+}
+
+fn route_keyboard_input<Id: PartialEq>(
+    focused_surface: Option<&Id>,
+    open: &OpenSurfaces<Id>,
+) -> Option<KeyboardInputTarget> {
+    match classify_surface(focused_surface?, open)? {
+        SurfaceTarget::Settings => Some(KeyboardInputTarget::Settings),
+        SurfaceTarget::Editor => Some(KeyboardInputTarget::Editor),
+        SurfaceTarget::Keyboard => None,
+    }
+}
+
+fn route_touch_event<Id: PartialEq>(
+    touch_id: i32,
+    active_touches: &HashMap<i32, Id>,
+    open: &OpenSurfaces<Id>,
+) -> Option<SurfaceTarget> {
+    let surface = active_touches.get(&touch_id)?;
+    classify_surface(surface, open)
+}
+
+#[derive(Debug, Clone)]
+struct InputSurfaceTracker<Id> {
+    keyboard_focus: Option<Id>,
+    touch_surfaces: HashMap<i32, Id>,
+}
+
+impl<Id> Default for InputSurfaceTracker<Id> {
+    fn default() -> Self {
+        Self {
+            keyboard_focus: None,
+            touch_surfaces: HashMap::new(),
+        }
+    }
+}
+
+impl<Id: PartialEq> InputSurfaceTracker<Id> {
+    fn on_keyboard_enter(&mut self, surface: Id) {
+        self.keyboard_focus = Some(surface);
+    }
+
+    fn on_keyboard_leave(&mut self, surface: &Id) -> bool {
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            self.keyboard_focus = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_keyboard_focus(&mut self) {
+        self.keyboard_focus = None;
+    }
+
+    fn keyboard_target(&self, open: &OpenSurfaces<Id>) -> Option<KeyboardInputTarget> {
+        route_keyboard_input(self.keyboard_focus.as_ref(), open)
+    }
+
+    fn on_touch_down(
+        &mut self,
+        touch_id: i32,
+        surface: Id,
+        open: &OpenSurfaces<Id>,
+    ) -> Option<SurfaceTarget> {
+        let target = classify_surface(&surface, open)?;
+        self.touch_surfaces.insert(touch_id, surface);
+        Some(target)
+    }
+
+    fn on_touch_motion(&self, touch_id: i32, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+        route_touch_event(touch_id, &self.touch_surfaces, open)
+    }
+
+    fn on_touch_up(&mut self, touch_id: i32, open: &OpenSurfaces<Id>) -> Option<SurfaceTarget> {
+        let target = route_touch_event(touch_id, &self.touch_surfaces, open);
+        self.touch_surfaces.remove(&touch_id);
+        target
+    }
+
+    fn clear_touches(&mut self) {
+        self.touch_surfaces.clear();
+    }
+
+    fn on_surface_closed(&mut self, surface: &Id) -> bool {
+        self.touch_surfaces.retain(|_, tracked| tracked != surface);
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            self.keyboard_focus = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Thin native Wayland platform backend executing [`AppEffect`]s emitted by [`AppCore`].
+struct WaylandBackend {
+    qh: QueueHandle<WlboardRuntime>,
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -195,7 +310,6 @@ struct WlboardRuntime {
     vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
     input_method_global: Option<ZwpInputMethodV1>,
     input_panel_global: Option<ZwpInputPanelV1>,
-    input_method_mode: bool,
     pending_im_show: bool,
     im_offset_x: i32,
     im_lift_y: i32,
@@ -205,29 +319,28 @@ struct WlboardRuntime {
 
     renderer: UiRenderer,
     clipboard: ClipboardBridge,
-    state: KeyboardState,
-    preset_store: PresetStore,
-    panel_store: PanelStore,
     platform: PlatformHandle,
-    output_bounds: OutputBounds,
 
     kb_surface: Option<KeyboardSurfaceState>,
     settings_surface: Option<ToplevelSurfaceState>,
-    settings_view: SettingsView,
     editor_surface: Option<ToplevelSurfaceState>,
-    editor_view: PanelEditorView,
 
-    hovered_toolbar: Option<KeyboardHit>,
     kb_drag: Option<KeyboardDragMode>,
-    repeat: Option<RepeatState>,
+    input_tracker: InputSurfaceTracker<ObjectId>,
+    physical_keymap: Option<ActiveKeymap>,
     physical_shift_held: bool,
+    physical_caps_lock: bool,
     physical_ctrl_held: bool,
-    config_dirty_since: Option<Instant>,
-    watchdog_deadline: Option<Instant>,
+    physical_altgr_held: bool,
+    physical_group: usize,
+}
+
+struct WlboardRuntime {
+    core: AppCore,
+    backend: WaylandBackend,
     armed_deadline: Option<Instant>,
     timer_token: Option<RegistrationToken>,
     loop_handle: Option<LoopHandle<'static, Self>>,
-    running: bool,
     shutdown_flag: Arc<AtomicBool>,
 }
 
@@ -294,49 +407,24 @@ pub fn run_wayland_app(
         None
     };
 
-    let config = AppConfig::load_default();
-    let preset_store = PresetStore::default_store();
-    let panel_store = PanelStore::default_store();
-    let mut kb_state = KeyboardState::new(config, &preset_store, &panel_store);
-    kb_state.input_method_mode = active_im_mode;
-    if let Some(ref pid) = options.initial_panel {
-        kb_state.set_panel(pid);
-    }
-    if active_im_mode {
-        kb_state.visible = false;
-    } else if options.force_show {
-        kb_state.visible = true;
-    }
-    if options.open_settings {
-        kb_state.settings_open = true;
-    }
-    if options.open_panel_editor {
-        kb_state.panel_editor_open = true;
-    }
+    let display_backend_label = if active_im_mode {
+        "Wayland Input Method (Lockscreen / SDDM)".to_owned()
+    } else {
+        "Wayland (wlr-layer-shell)".to_owned()
+    };
+
+    let mut core = AppCore::from_launch_options(
+        &options,
+        OutputBounds::default(),
+        active_im_mode,
+        display_backend_label,
+    );
 
     let (platform_tx, platform_rx): (channel::Sender<PlatformEvent>, Channel<PlatformEvent>) =
         channel::channel();
-
-    let initial_tray = TrayState {
-        visible: kb_state.visible,
-        style: kb_state.config.layout.style,
-        active_layout: kb_state.config.layout.active.clone(),
-        active_panel: kb_state.config.layout.active_panel.clone(),
-        panels: kb_state
-            .panels
-            .iter()
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect(),
-        languages: kb_state
-            .visible_layouts()
-            .into_iter()
-            .map(|l| (l.code.clone(), l.display_name.clone()))
-            .collect(),
-        revision: 1,
-    };
     let platform = PlatformHandle::spawn(
-        initial_tray,
-        kb_state.registry.clone(),
+        core.initial_tray_state(),
+        core.state.registry.clone(),
         !active_im_mode,
         move |ev| {
             let _ = platform_tx.send(ev);
@@ -346,19 +434,12 @@ pub fn run_wayland_app(
     let input = if active_im_mode {
         InputManager::for_input_method()
     } else {
-        InputManager::auto_select(None, kb_state.active_layout())
+        InputManager::auto_select(None, core.state.active_layout())
     };
-    kb_state.input_backend_status = input.status_detail();
+    core.state.input_backend_status = input.status_detail();
 
-    let mut settings_view = SettingsView::new(&kb_state.config.appearance);
-    settings_view.display_backend_label = if active_im_mode {
-        "Wayland Input Method (Lockscreen / SDDM)".to_owned()
-    } else {
-        "Wayland (wlr-layer-shell)".to_owned()
-    };
-    let editor_view = PanelEditorView::new(&kb_state);
-
-    let mut runtime = WlboardRuntime {
+    let backend = WaylandBackend {
+        qh: qh.clone(),
         registry_state,
         seat_state,
         output_state,
@@ -375,7 +456,6 @@ pub fn run_wayland_app(
         vk_manager,
         input_method_global,
         input_panel_global,
-        input_method_mode: active_im_mode,
         pending_im_show: false,
         im_offset_x: 0,
         im_lift_y: 0,
@@ -383,27 +463,26 @@ pub fn run_wayland_app(
         input_initialized: active_im_mode,
         renderer: UiRenderer::new(),
         clipboard: ClipboardBridge::new(),
-        state: kb_state,
-        preset_store,
-        panel_store,
         platform,
-        output_bounds: OutputBounds::default(),
         kb_surface: None,
         settings_surface: None,
-        settings_view,
         editor_surface: None,
-        editor_view,
-        hovered_toolbar: None,
         kb_drag: None,
-        repeat: None,
+        input_tracker: InputSurfaceTracker::default(),
+        physical_keymap: None,
         physical_shift_held: false,
+        physical_caps_lock: false,
         physical_ctrl_held: false,
-        config_dirty_since: None,
-        watchdog_deadline: None,
+        physical_altgr_held: false,
+        physical_group: 0,
+    };
+
+    let mut runtime = WlboardRuntime {
+        core,
+        backend,
         armed_deadline: None,
         timer_token: None,
         loop_handle: None,
-        running: true,
         shutdown_flag,
     };
 
@@ -418,23 +497,17 @@ pub fn run_wayland_app(
 
     if !active_im_mode {
         runtime
+            .core
             .state
             .config
             .window
-            .clamp_to_output(runtime.output_bounds);
-        if runtime.state.visible {
-            runtime.create_keyboard_surface(&qh);
-        }
-        if runtime.state.settings_open {
-            runtime.create_settings_surface(&qh);
-        }
-        if runtime.state.panel_editor_open {
-            runtime.create_editor_surface(&qh);
-        }
+            .clamp_to_output(runtime.core.output_bounds);
+        let startup = runtime.core.startup_effects();
+        runtime.apply_effects(startup);
     } else {
         info!(
             "wlboard listening in Wayland Input Method mode (output {}x{}, awaiting Lockscreen/SDDM activation)",
-            runtime.output_bounds.width, runtime.output_bounds.height
+            runtime.core.output_bounds.width, runtime.core.output_bounds.height
         );
     }
     let _ = conn.flush();
@@ -449,11 +522,10 @@ pub fn run_wayland_app(
         .insert(loop_handle.clone())
         .map_err(|e| WaylandRunError::Runtime(format!("Failed inserting WaylandSource: {e}")))?;
 
-    let qh_platform = qh.clone();
     loop_handle
         .insert_source(platform_rx, move |event, _, app| {
             if let channel::Event::Msg(ev) = event {
-                app.handle_platform_event(ev, &qh_platform);
+                app.handle_platform_event(ev);
             }
         })
         .map_err(|e| {
@@ -467,14 +539,14 @@ pub fn run_wayland_app(
             |_, stream, app| {
                 let mut buf = [0u8; 32];
                 let _ = std::io::Read::read(&mut &**stream, &mut buf);
-                app.running = false;
+                app.core.running = false;
                 Ok(PostAction::Remove)
             },
         );
     }
 
     // Strictly event-driven loop: blocks indefinitely in epoll_pwait when idle (0 wakeups/sec!).
-    while runtime.running && !runtime.shutdown_flag.load(Ordering::Relaxed) {
+    while runtime.core.running && !runtime.shutdown_flag.load(Ordering::Relaxed) {
         runtime.sync_dynamic_timer();
         let _ = conn.flush();
         if let Err(err) = event_loop.dispatch(None, &mut runtime) {
@@ -485,98 +557,15 @@ pub fn run_wayland_app(
     }
 
     info!("Shutting down wlboard cleanly — releasing all virtual keys");
-    runtime.release_all_keys();
-    runtime.save_config_now();
-    runtime.platform.shutdown();
-    runtime.input_method_global = None;
-    runtime.input_panel_global = None;
+    let shutdown = runtime.core.shutdown_effects();
+    runtime.apply_effects(shutdown);
+    runtime.backend.platform.shutdown();
+    runtime.backend.input_method_global = None;
+    runtime.backend.input_panel_global = None;
     Ok(())
 }
 
-impl WlboardRuntime {
-    fn ensure_primary_seat(&mut self, qh: &QueueHandle<Self>) {
-        if self.primary_seat.is_none()
-            && let Some(seat) = self.seat_state.seats().next()
-        {
-            self.primary_seat = Some(seat.clone());
-        }
-        if !self.input_initialized
-            && let Some(seat) = self.primary_seat.clone()
-        {
-            self.input_initialized = true;
-            if let Some(ref mgr) = self.vk_manager {
-                let vk = mgr.create_virtual_keyboard(&seat, qh, VirtualKeyboardData);
-                self.input = InputManager::auto_select(Some(vk), self.state.active_layout());
-                self.state.input_backend_status = self.input.status_detail();
-                self.mark_settings_dirty();
-            }
-        }
-    }
-
-    fn resolve_seat(&mut self, qh: &QueueHandle<Self>) -> Option<wl_seat::WlSeat> {
-        if self.primary_seat.is_none() {
-            self.ensure_primary_seat(qh);
-        }
-        self.primary_seat
-            .clone()
-            .or_else(|| self.seat_state.seats().next())
-    }
-
-    /// Arm or disarm the single one-shot `calloop::Timer` strictly when needed
-    /// (active key repeat, debounced config save, or held-key stuck watchdog).
-    /// When idle, zero timers are armed so `epoll_pwait` generates **0 wakeups/sec**.
-    fn sync_dynamic_timer(&mut self) {
-        let Some(ref handle) = self.loop_handle else {
-            return;
-        };
-
-        let repeat_at = self.repeat.map(|r| r.next_fire);
-        let save_at = self
-            .config_dirty_since
-            .map(|t| t + Duration::from_millis(250));
-        // Latched/locked modifiers and the repeating key are held on purpose; only arm the
-        // watchdog when some other key is pressed, so a locked Shift costs 0 wakeups/sec.
-        let watchdog_at = if self
-            .input
-            .has_unaccounted_held_keys(&self.watchdog_active_keys())
-        {
-            Some(
-                *self
-                    .watchdog_deadline
-                    .get_or_insert_with(|| Instant::now() + WATCHDOG_CHECK_DELAY),
-            )
-        } else {
-            self.watchdog_deadline = None;
-            None
-        };
-
-        let desired = [repeat_at, save_at, watchdog_at]
-            .into_iter()
-            .flatten()
-            .min();
-
-        if desired == self.armed_deadline && (desired.is_none() == self.timer_token.is_none()) {
-            return;
-        }
-
-        if let Some(tok) = self.timer_token.take() {
-            handle.remove(tok);
-        }
-        self.armed_deadline = desired;
-
-        if let Some(at) = desired {
-            let dur = at.saturating_duration_since(Instant::now());
-            if let Ok(tok) = handle.insert_source(Timer::from_duration(dur), |_, _, app| {
-                app.timer_token = None;
-                app.armed_deadline = None;
-                app.periodic_tick();
-                TimeoutAction::Drop
-            }) {
-                self.timer_token = Some(tok);
-            }
-        }
-    }
-
+impl WaylandBackend {
     fn map_kb_point(&self, p: Point) -> Point {
         if let Some(ref kb) = self.kb_surface
             && matches!(kb.kind, KeyboardSurfaceKind::InputPanel { .. })
@@ -585,122 +574,6 @@ impl WlboardRuntime {
         } else {
             p
         }
-    }
-
-    fn clamp_floating_keyboard_to_output(&mut self, qh: &QueueHandle<Self>) {
-        if self.input_method_mode {
-            return;
-        }
-        let prev = self.state.config.window;
-        self.state.config.window.clamp_to_output(self.output_bounds);
-        let next = self.state.config.window;
-        if next != prev {
-            if let Some(ref mut kb) = self.kb_surface
-                && let KeyboardSurfaceKind::Layer(ref layer) = kb.kind
-            {
-                layer.set_size(next.width, next.height);
-                layer.set_margin(next.y, 0, 0, next.x);
-                kb.dirty = true;
-                layer.commit();
-            }
-            self.mark_config_dirty();
-            self.redraw_keyboard_if_needed(qh);
-        }
-    }
-
-    fn create_keyboard_surface(&mut self, qh: &QueueHandle<Self>) {
-        if self.kb_surface.is_some() {
-            return;
-        }
-
-        if self.input_method_mode
-            && let Some(ref panel_mgr) = self.input_panel_global
-        {
-            let output = self
-                .primary_output
-                .clone()
-                .or_else(|| self.output_state.outputs().next());
-            let Some(out) = output else {
-                info!("Deferring input-panel creation until wl_output is announced");
-                self.pending_im_show = true;
-                return;
-            };
-            self.pending_im_show = false;
-
-            let max_w = self
-                .output_bounds
-                .width
-                .saturating_sub(24)
-                .max(MIN_WINDOW_WIDTH);
-            let max_h = ((self.output_bounds.height * 48) / 100)
-                .max(240)
-                .max(MIN_WINDOW_HEIGHT);
-            let im_w = self
-                .state
-                .config
-                .window
-                .width
-                .clamp(MIN_WINDOW_WIDTH, max_w);
-            let im_h = self
-                .state
-                .config
-                .window
-                .height
-                .clamp(MIN_WINDOW_HEIGHT, max_h);
-            self.state.config.window.width = im_w;
-            self.state.config.window.height = im_h;
-            self.im_offset_x = ((self.output_bounds.width as i32 - im_w as i32) / 2).max(0);
-            self.im_lift_y = 0;
-
-            let surface = self.compositor_state.create_surface(qh);
-            let panel_surface = panel_mgr.get_input_panel_surface(&surface, qh, InputMethodData);
-            panel_surface.set_toplevel(&out, ImPanelPosition::CenterBottom as u32);
-
-            let layout = KeyboardViewLayout::compute(&self.state, im_w as f32, im_h as f32);
-            self.kb_surface = Some(KeyboardSurfaceState {
-                kind: KeyboardSurfaceKind::InputPanel {
-                    surface,
-                    panel_surface,
-                },
-                configured: true,
-                scale: 1,
-                dirty: true,
-                layout,
-            });
-            self.state.visible = true;
-            // Attach SHM buffer + click-through input_region and commit ONCE atomically.
-            self.redraw_keyboard_if_needed(qh);
-            info!("Committed draggable input-panel surface ({im_w}x{im_h}) at CenterBottom");
-            return;
-        }
-
-        self.state.config.window.clamp_to_output(self.output_bounds);
-        let geom = self.state.config.window;
-
-        let Some(ref layer_shell) = self.layer_shell else {
-            return;
-        };
-        let surface = self.compositor_state.create_surface(qh);
-        let layer =
-            layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("wlboard"), None);
-        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_exclusive_zone(-1);
-        layer.set_size(geom.width, geom.height);
-        layer.set_margin(geom.y, 0, 0, geom.x);
-        layer.commit();
-
-        let layout =
-            KeyboardViewLayout::compute(&self.state, geom.width as f32, geom.height as f32);
-        self.kb_surface = Some(KeyboardSurfaceState {
-            kind: KeyboardSurfaceKind::Layer(layer),
-            configured: false,
-            scale: 1,
-            dirty: true,
-            layout,
-        });
-        self.state.visible = true;
-        self.sync_tray_state();
     }
 
     fn release_pool_if_hidden(&mut self) {
@@ -712,327 +585,65 @@ impl WlboardRuntime {
         }
     }
 
-    fn destroy_keyboard_surface(&mut self) {
-        self.pending_im_show = false;
-        self.release_all_keys();
-        self.kb_drag = None;
-        self.hovered_toolbar = None;
-        self.state.hovered_key_id = None;
-        if let Some(kb) = self.kb_surface.take()
-            && let KeyboardSurfaceKind::InputPanel {
-                surface,
-                panel_surface,
-            } = kb.kind
-        {
-            surface.attach(None, 0, 0);
-            surface.commit();
-            drop(panel_surface);
-            surface.destroy();
-        }
-        self.state.visible = false;
-        self.release_pool_if_hidden();
-        self.sync_tray_state();
-    }
-
-    fn create_settings_surface(&mut self, qh: &QueueHandle<Self>) {
-        if self.settings_surface.is_some() {
-            return;
-        }
-        let Some(ref xdg_shell) = self.xdg_shell else {
-            return;
-        };
-        self.state.reload_presets(&self.preset_store);
-        self.state.reload_panels(&self.panel_store);
-        self.settings_view
-            .sync_from_appearance(&self.state.config.appearance);
-        self.settings_view.refresh_system_status();
-
-        let max_w = self.output_bounds.width.saturating_sub(32).max(640);
-        let max_h = self.output_bounds.height.saturating_sub(64).max(540);
-        let init_w = SETTINGS_DEFAULT_WIDTH.min(max_w);
-        let init_h = SETTINGS_DEFAULT_HEIGHT.min(max_h);
-
-        let surface = self.compositor_state.create_surface(qh);
-        let window = xdg_shell.create_window(surface, WindowDecorations::None, qh);
-        window.set_title("Customize wlboard");
-        window.set_app_id("io.github.olekkut.wlboard");
-        window.set_min_size(Some((640, 540)));
-        window.commit();
-
-        self.settings_view.width = init_w as f32;
-        self.settings_view.height = init_h as f32;
-        self.settings_surface = Some(ToplevelSurfaceState {
-            window,
-            configured: false,
-            scale: 1,
-            dirty: true,
-        });
-        self.state.settings_open = true;
-        self.mark_keyboard_dirty();
-    }
-
-    fn destroy_settings_surface(&mut self) {
-        self.settings_surface = None;
-        self.state.settings_open = false;
-        self.settings_view.focused_field = None;
-        self.release_pool_if_hidden();
-        self.mark_keyboard_dirty();
-    }
-
-    fn create_editor_surface(&mut self, qh: &QueueHandle<Self>) {
-        if self.editor_surface.is_some() {
-            return;
-        }
-        let Some(ref xdg_shell) = self.xdg_shell else {
-            return;
-        };
-        self.state.reload_panels(&self.panel_store);
-        self.editor_view.load_panel(self.state.active_panel_def());
-
-        let max_w = self.output_bounds.width.saturating_sub(32).max(780);
-        let max_h = self.output_bounds.height.saturating_sub(64).max(500);
-        let init_w = PANEL_EDITOR_DEFAULT_WIDTH.min(max_w);
-        let init_h = PANEL_EDITOR_DEFAULT_HEIGHT.min(max_h);
-
-        let surface = self.compositor_state.create_surface(qh);
-        let window = xdg_shell.create_window(surface, WindowDecorations::None, qh);
-        window.set_title("wlboard Panel Editor");
-        window.set_app_id("io.github.olekkut.wlboard");
-        window.set_min_size(Some((780, 500)));
-        window.commit();
-
-        self.editor_view.width = init_w as f32;
-        self.editor_view.height = init_h as f32;
-        self.editor_surface = Some(ToplevelSurfaceState {
-            window,
-            configured: false,
-            scale: 1,
-            dirty: true,
-        });
-        self.state.panel_editor_open = true;
-        self.mark_keyboard_dirty();
-    }
-
-    fn destroy_editor_surface(&mut self) {
-        self.editor_surface = None;
-        self.state.panel_editor_open = false;
-        self.editor_view.focused_field = None;
-        self.release_pool_if_hidden();
-        self.mark_keyboard_dirty();
-    }
-
-    fn sync_tray_state(&self) {
-        self.platform.update_tray(
-            self.state.visible,
-            self.state.config.layout.style,
-            self.state.config.layout.active.clone(),
-            self.state.config.layout.active_panel.clone(),
-            self.state
-                .panels
-                .iter()
-                .map(|p| (p.id.clone(), p.name.clone()))
-                .collect(),
-            self.state
-                .visible_layouts()
-                .into_iter()
-                .map(|l| (l.code.clone(), l.display_name.clone()))
-                .collect(),
-        );
-    }
-
-    fn mark_keyboard_dirty(&mut self) {
-        if let Some(ref mut kb) = self.kb_surface {
-            kb.dirty = true;
+    fn open_surfaces(&self) -> OpenSurfaces<ObjectId> {
+        OpenSurfaces {
+            keyboard: self.kb_surface.as_ref().map(|kb| kb.kind.wl_surface().id()),
+            settings: self
+                .settings_surface
+                .as_ref()
+                .map(|s| s.window.wl_surface().id()),
+            editor: self
+                .editor_surface
+                .as_ref()
+                .map(|e| e.window.wl_surface().id()),
         }
     }
 
-    fn mark_settings_dirty(&mut self) {
-        if let Some(ref mut s) = self.settings_surface {
-            s.dirty = true;
+    fn clear_surface_tracking(&mut self, surface_id: &ObjectId) {
+        if self.input_tracker.on_surface_closed(surface_id) {
+            self.physical_shift_held = false;
+            self.physical_ctrl_held = false;
+            self.physical_altgr_held = false;
         }
     }
 
-    fn mark_editor_dirty(&mut self) {
-        if let Some(ref mut e) = self.editor_surface {
-            e.dirty = true;
-        }
+    fn is_keyboard_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.kb_surface
+            .as_ref()
+            .is_some_and(|kb| kb.kind.wl_surface() == surface)
     }
 
-    fn mark_config_dirty(&mut self) {
-        self.config_dirty_since = Some(Instant::now());
+    fn is_settings_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.settings_surface
+            .as_ref()
+            .is_some_and(|s| s.window.wl_surface() == surface)
     }
 
-    fn save_config_now(&mut self) {
-        self.config_dirty_since = None;
-        if let Err(err) = self.state.config.save_default() {
-            warn!("Failed saving config.toml: {err}");
-        }
+    fn is_editor_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.editor_surface
+            .as_ref()
+            .is_some_and(|e| e.window.wl_surface() == surface)
     }
 
-    fn release_all_keys(&mut self) {
-        self.repeat = None;
-        let cmds = self.state.release_all();
-        self.input.execute(&cmds);
+    fn redraw_dirty(&mut self, core: &mut AppCore) {
+        self.redraw_keyboard_if_needed(core);
+        self.redraw_settings_if_needed(core);
+        self.redraw_editor_if_needed(core);
     }
 
-    fn apply_layout_change(&mut self, code: &str, push_to_system: bool) {
-        if self.state.set_layout(code) {
-            self.input.apply_layout(self.state.active_layout());
-            if push_to_system
-                && !self.input_method_mode
-                && self.state.config.layout.system_layout_sync
-            {
-                self.platform.sync_system_layout(
-                    self.state.config.layout.active.clone(),
-                    self.state.config.layout.auto_register_kde_layouts,
-                );
-            }
-            self.sync_tray_state();
-            self.mark_config_dirty();
-            self.mark_keyboard_dirty();
-            self.mark_settings_dirty();
-            self.mark_editor_dirty();
-        }
-    }
-
-    fn handle_platform_event(&mut self, ev: PlatformEvent, qh: &QueueHandle<Self>) {
-        match ev {
-            PlatformEvent::ToggleVisible => {
-                if self.kb_surface.is_some() {
-                    self.destroy_keyboard_surface();
-                } else {
-                    self.create_keyboard_surface(qh);
-                }
-            }
-            PlatformEvent::Show => {
-                self.create_keyboard_surface(qh);
-            }
-            PlatformEvent::Hide => {
-                self.destroy_keyboard_surface();
-            }
-            PlatformEvent::OpenSettings => {
-                self.create_settings_surface(qh);
-            }
-            PlatformEvent::OpenPanelEditor => {
-                self.create_editor_surface(qh);
-            }
-            PlatformEvent::ToggleCompactStyle => {
-                let next = match self.state.config.layout.style {
-                    KeyboardStyle::Standard => KeyboardStyle::CompactTv,
-                    KeyboardStyle::CompactTv => KeyboardStyle::Standard,
-                };
-                self.state.set_style(next);
-                self.sync_tray_state();
-                self.mark_config_dirty();
-                self.mark_keyboard_dirty();
-                self.mark_settings_dirty();
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            PlatformEvent::SetLayout(code) => {
-                self.apply_layout_change(&code, true);
-                self.redraw_dirty(qh);
-            }
-            PlatformEvent::SetPanel(pid) => {
-                if self.state.set_panel(&pid) {
-                    self.sync_tray_state();
-                    self.mark_config_dirty();
-                    self.mark_keyboard_dirty();
-                    self.mark_settings_dirty();
-                    self.mark_editor_dirty();
-                    self.redraw_dirty(qh);
-                }
-            }
-            PlatformEvent::ExternalLayoutChanged(code) => {
-                if self.state.config.layout.system_layout_sync {
-                    self.apply_layout_change(&code, false);
-                    self.redraw_dirty(qh);
-                }
-            }
-            PlatformEvent::LayoutSyncStatus(status) => {
-                self.state.layout_sync_status = status;
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            PlatformEvent::SystemActionFinished(msg) => {
-                self.settings_view.status_message = Some(msg);
-                self.settings_view.status_folder = None;
-                self.settings_view.refresh_system_status();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            PlatformEvent::Quit => {
-                self.running = false;
-            }
-        }
-    }
-
-    /// Keys the UI holds down on purpose (active modifiers and the repeating key), which the
-    /// stuck-key watchdog must never release.
-    fn watchdog_active_keys(&self) -> Vec<wlboard_core::KeyCode> {
-        let mut active_held: Vec<_> = wlboard_core::ModifierKind::WATCHDOG_KINDS
-            .into_iter()
-            .filter(|kind| self.state.modifiers.is_active(*kind))
-            .map(wlboard_core::ModifierKind::keycode)
-            .collect();
-        if let Some(ref rep) = self.repeat {
-            active_held.push(rep.keycode);
-        }
-        active_held
-    }
-
-    fn periodic_tick(&mut self) {
-        let now = Instant::now();
-
-        if let Some(ref mut rep) = self.repeat
-            && now >= rep.next_fire
-        {
-            self.input
-                .execute(&[wlboard_core::InputCommand::Tap(rep.keycode)]);
-            rep.next_fire = now + REPEAT_INTERVAL;
-        }
-
-        if self.input.has_held_keys() {
-            let active_held = self.watchdog_active_keys();
-            let released = self.input.watchdog_tick(&active_held, now);
-            if released > 0 {
-                debug!("Stuck-key watchdog released {released} orphaned key(s)");
-            }
-            self.watchdog_deadline = if self.input.has_unaccounted_held_keys(&active_held) {
-                Some(now + WATCHDOG_CHECK_DELAY)
-            } else {
-                None
-            };
-        } else {
-            self.watchdog_deadline = None;
-        }
-
-        if let Some(since) = self.config_dirty_since
-            && now.duration_since(since) >= Duration::from_millis(250)
-        {
-            self.save_config_now();
-        }
-    }
-
-    fn redraw_dirty(&mut self, qh: &QueueHandle<Self>) {
-        self.redraw_keyboard_if_needed(qh);
-        self.redraw_settings_if_needed(qh);
-        self.redraw_editor_if_needed(qh);
-    }
-
-    fn redraw_keyboard_if_needed(&mut self, _qh: &QueueHandle<Self>) {
+    fn redraw_keyboard_if_needed(&mut self, core: &AppCore) {
         let Some(ref mut kb) = self.kb_surface else {
             return;
         };
         if !kb.configured || !kb.dirty {
             return;
         }
-        let geom = self.state.config.window;
+        let geom = core.state.config.window;
         let scale = kb.scale.max(1);
         let kb_phys_w = (geom.width * scale as u32) as i32;
         let kb_phys_h = (geom.height * scale as u32) as i32;
 
-        kb.layout = KeyboardViewLayout::compute(&self.state, geom.width as f32, geom.height as f32);
+        kb.layout = KeyboardViewLayout::compute(&core.state, geom.width as f32, geom.height as f32);
 
         let Some(mut pixmap) = Pixmap::new(kb_phys_w as u32, kb_phys_h as u32) else {
             return;
@@ -1040,8 +651,8 @@ impl WlboardRuntime {
         kb.layout.render(
             &mut self.renderer,
             &mut pixmap,
-            &self.state,
-            self.hovered_toolbar.as_ref(),
+            &core.state,
+            core.hovered_toolbar.as_ref(),
             scale as f32,
         );
 
@@ -1049,8 +660,8 @@ impl WlboardRuntime {
         if is_im_panel {
             // Transparent full-width bottom-anchored canvas so the user can drag horizontally and
             // lift upward on Lockscreen/SDDM while all surrounding pixels stay 100% click-through!
-            let surf_w = self.output_bounds.width.max(geom.width);
-            let max_lift = (self.output_bounds.height / 3).max(40) as i32;
+            let surf_w = core.output_bounds.width.max(geom.width);
+            let max_lift = (core.output_bounds.height / 3).max(40) as i32;
             self.im_lift_y = self.im_lift_y.clamp(0, max_lift);
             self.im_offset_x = self
                 .im_offset_x
@@ -1128,7 +739,7 @@ impl WlboardRuntime {
         kb.dirty = false;
     }
 
-    fn redraw_settings_if_needed(&mut self, _qh: &QueueHandle<Self>) {
+    fn redraw_settings_if_needed(&mut self, core: &mut AppCore) {
         let Some(ref mut s) = self.settings_surface else {
             return;
         };
@@ -1136,8 +747,8 @@ impl WlboardRuntime {
             return;
         }
         let scale = s.scale.max(1);
-        let logical_w = self.settings_view.width.round().max(320.0) as u32;
-        let logical_h = self.settings_view.height.round().max(320.0) as u32;
+        let logical_w = core.settings_view.width.round().max(320.0) as u32;
+        let logical_h = core.settings_view.height.round().max(320.0) as u32;
         let phys_w = (logical_w * scale as u32) as i32;
         let phys_h = (logical_h * scale as u32) as i32;
         let stride = phys_w * 4;
@@ -1145,8 +756,8 @@ impl WlboardRuntime {
         let Some(mut pixmap) = Pixmap::new(phys_w as u32, phys_h as u32) else {
             return;
         };
-        self.settings_view
-            .render(&mut self.renderer, &mut pixmap, &self.state, scale as f32);
+        core.settings_view
+            .render(&mut self.renderer, &mut pixmap, &core.state, scale as f32);
 
         let Some(pool) = ensure_shm_pool(
             &mut self.pool,
@@ -1175,7 +786,7 @@ impl WlboardRuntime {
         s.dirty = false;
     }
 
-    fn redraw_editor_if_needed(&mut self, _qh: &QueueHandle<Self>) {
+    fn redraw_editor_if_needed(&mut self, core: &mut AppCore) {
         let Some(ref mut e) = self.editor_surface else {
             return;
         };
@@ -1183,8 +794,8 @@ impl WlboardRuntime {
             return;
         }
         let scale = e.scale.max(1);
-        let logical_w = self.editor_view.width.round().max(640.0) as u32;
-        let logical_h = self.editor_view.height.round().max(480.0) as u32;
+        let logical_w = core.editor_view.width.round().max(640.0) as u32;
+        let logical_h = core.editor_view.height.round().max(480.0) as u32;
         let phys_w = (logical_w * scale as u32) as i32;
         let phys_h = (logical_h * scale as u32) as i32;
         let stride = phys_w * 4;
@@ -1192,11 +803,11 @@ impl WlboardRuntime {
         let Some(mut pixmap) = Pixmap::new(phys_w as u32, phys_h as u32) else {
             return;
         };
-        self.editor_view.render(
+        core.editor_view.render(
             &mut self.renderer,
             &mut pixmap,
-            &self.state,
-            &self.panel_store,
+            &core.state,
+            &core.panel_store,
             scale as f32,
         );
 
@@ -1226,34 +837,410 @@ impl WlboardRuntime {
         wl_surf.commit();
         e.dirty = false;
     }
+}
 
-    fn is_keyboard_surface(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.kb_surface
-            .as_ref()
-            .is_some_and(|kb| kb.kind.wl_surface() == surface)
+impl PlatformBackend for WaylandBackend {
+    fn open_windows(&self) -> OpenWindows {
+        OpenWindows {
+            keyboard: self.kb_surface.is_some(),
+            settings: self.settings_surface.is_some(),
+            editor: self.editor_surface.is_some(),
+        }
     }
 
-    fn is_settings_surface(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.settings_surface
-            .as_ref()
-            .is_some_and(|s| s.window.wl_surface() == surface)
+    fn execute_input(&mut self, cmds: &[InputCommand]) {
+        self.input.execute(cmds);
     }
 
-    fn is_editor_surface(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.editor_surface
-            .as_ref()
-            .is_some_and(|e| e.window.wl_surface() == surface)
+    fn apply_input_layout(&mut self, layout: &LayoutDefinition) {
+        self.input.apply_layout(layout);
     }
 
-    fn handle_kb_press(
-        &mut self,
-        contact: ContactId,
-        raw_p: Point,
-        right_click: bool,
-        qh: &QueueHandle<Self>,
-    ) {
-        let p = self.map_kb_point(raw_p);
+    fn has_held_keys(&self) -> bool {
+        self.input.has_held_keys()
+    }
+
+    fn has_unaccounted_held_keys(&self, active_held: &[KeyCode]) -> bool {
+        self.input.has_unaccounted_held_keys(active_held)
+    }
+
+    fn run_watchdog(&mut self, active_held: &[KeyCode], now: Instant) -> usize {
+        self.input.watchdog_tick(active_held, now)
+    }
+
+    fn sync_system_layout(&mut self, code: String, auto_register_kde: bool) {
+        self.platform.sync_system_layout(code, auto_register_kde);
+    }
+
+    fn sync_tray(&mut self, snapshot: TraySnapshot) {
+        self.platform.update_tray(
+            snapshot.visible,
+            snapshot.style,
+            snapshot.active_layout,
+            snapshot.active_panel,
+            snapshot.panels,
+            snapshot.languages,
+        );
+    }
+
+    fn show_keyboard(&mut self, core: &mut AppCore) {
+        if self.kb_surface.is_some() {
+            return;
+        }
+        let qh = self.qh.clone();
+
+        if core.input_method_mode
+            && let Some(ref panel_mgr) = self.input_panel_global
+        {
+            let output = self
+                .primary_output
+                .clone()
+                .or_else(|| self.output_state.outputs().next());
+            let Some(out) = output else {
+                info!("Deferring input-panel creation until wl_output is announced");
+                self.pending_im_show = true;
+                return;
+            };
+            self.pending_im_show = false;
+
+            let max_w = core
+                .output_bounds
+                .width
+                .saturating_sub(24)
+                .max(MIN_WINDOW_WIDTH);
+            let max_h = ((core.output_bounds.height * 48) / 100)
+                .max(240)
+                .max(MIN_WINDOW_HEIGHT);
+            let im_w = core
+                .state
+                .config
+                .window
+                .width
+                .clamp(MIN_WINDOW_WIDTH, max_w);
+            let im_h = core
+                .state
+                .config
+                .window
+                .height
+                .clamp(MIN_WINDOW_HEIGHT, max_h);
+            core.state.config.window.width = im_w;
+            core.state.config.window.height = im_h;
+            self.im_offset_x = ((core.output_bounds.width as i32 - im_w as i32) / 2).max(0);
+            self.im_lift_y = 0;
+
+            let surface = self.compositor_state.create_surface(&qh);
+            let panel_surface = panel_mgr.get_input_panel_surface(&surface, &qh, InputMethodData);
+            panel_surface.set_toplevel(&out, ImPanelPosition::CenterBottom as u32);
+
+            let layout = KeyboardViewLayout::compute(&core.state, im_w as f32, im_h as f32);
+            self.kb_surface = Some(KeyboardSurfaceState {
+                kind: KeyboardSurfaceKind::InputPanel {
+                    surface,
+                    panel_surface,
+                },
+                configured: true,
+                scale: 1,
+                dirty: true,
+                layout,
+            });
+            core.state.visible = true;
+            // Attach SHM buffer + click-through input_region and commit ONCE atomically.
+            self.redraw_keyboard_if_needed(core);
+            info!("Committed draggable input-panel surface ({im_w}x{im_h}) at CenterBottom");
+            return;
+        }
+
+        core.state.config.window.clamp_to_output(core.output_bounds);
+        let geom = core.state.config.window;
+
+        let Some(ref layer_shell) = self.layer_shell else {
+            return;
+        };
+        let surface = self.compositor_state.create_surface(&qh);
+        let layer =
+            layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("wlboard"), None);
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_exclusive_zone(-1);
+        layer.set_size(geom.width, geom.height);
+        layer.set_margin(geom.y, 0, 0, geom.x);
+        layer.commit();
+
+        let layout =
+            KeyboardViewLayout::compute(&core.state, geom.width as f32, geom.height as f32);
+        self.kb_surface = Some(KeyboardSurfaceState {
+            kind: KeyboardSurfaceKind::Layer(layer),
+            configured: false,
+            scale: 1,
+            dirty: true,
+            layout,
+        });
+        let effects = core.on_keyboard_opened();
+        execute_effects(core, self, effects);
+    }
+
+    fn hide_keyboard(&mut self, core: &mut AppCore) {
+        self.pending_im_show = false;
+        self.kb_drag = None;
+        let effects = core.on_keyboard_closed();
+        // Release all held keys before tearing down the surface/input-panel.
+        execute_effects(core, self, effects);
+        if let Some(kb) = self.kb_surface.take() {
+            self.clear_surface_tracking(&kb.kind.wl_surface().id());
+            if let KeyboardSurfaceKind::InputPanel {
+                surface,
+                panel_surface,
+            } = kb.kind
+            {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                drop(panel_surface);
+                surface.destroy();
+            }
+        }
+        self.release_pool_if_hidden();
+    }
+
+    fn open_settings(&mut self, core: &mut AppCore) {
+        if self.settings_surface.is_some() {
+            return;
+        }
+        let Some(ref xdg_shell) = self.xdg_shell else {
+            return;
+        };
+        let _ = core.prepare_open_settings();
+        let qh = self.qh.clone();
+
+        let surface = self.compositor_state.create_surface(&qh);
+        let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
+        window.set_title("Customize wlboard");
+        window.set_app_id("io.github.olekkut.wlboard");
+        window.set_min_size(Some((640, 540)));
+        window.commit();
+
+        self.settings_surface = Some(ToplevelSurfaceState {
+            window,
+            configured: false,
+            scale: 1,
+            dirty: true,
+        });
+        let effects = core.on_settings_opened();
+        execute_effects(core, self, effects);
+    }
+
+    fn close_settings(&mut self, core: &mut AppCore) {
+        if let Some(s) = self.settings_surface.take() {
+            self.clear_surface_tracking(&s.window.wl_surface().id());
+        }
+        let effects = core.on_settings_closed();
+        execute_effects(core, self, effects);
+        self.release_pool_if_hidden();
+    }
+
+    fn open_editor(&mut self, core: &mut AppCore) {
+        if self.editor_surface.is_some() {
+            return;
+        }
+        let Some(ref xdg_shell) = self.xdg_shell else {
+            return;
+        };
+        let _ = core.prepare_open_editor();
+        let qh = self.qh.clone();
+
+        let surface = self.compositor_state.create_surface(&qh);
+        let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
+        window.set_title("wlboard Panel Editor");
+        window.set_app_id("io.github.olekkut.wlboard");
+        window.set_min_size(Some((780, 500)));
+        window.commit();
+
+        self.editor_surface = Some(ToplevelSurfaceState {
+            window,
+            configured: false,
+            scale: 1,
+            dirty: true,
+        });
+        let effects = core.on_editor_opened();
+        execute_effects(core, self, effects);
+    }
+
+    fn close_editor(&mut self, core: &mut AppCore) {
+        if let Some(e) = self.editor_surface.take() {
+            self.clear_surface_tracking(&e.window.wl_surface().id());
+        }
+        let effects = core.on_editor_closed(Instant::now());
+        execute_effects(core, self, effects);
+        self.release_pool_if_hidden();
+    }
+
+    fn mark_dirty(&mut self, target: SurfaceTarget) {
+        match target {
+            SurfaceTarget::Keyboard => {
+                if let Some(ref mut kb) = self.kb_surface {
+                    kb.dirty = true;
+                }
+            }
+            SurfaceTarget::Settings => {
+                if let Some(ref mut s) = self.settings_surface {
+                    s.dirty = true;
+                }
+            }
+            SurfaceTarget::Editor => {
+                if let Some(ref mut e) = self.editor_surface {
+                    e.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn copy_clipboard(&mut self, text: &str) {
+        self.clipboard.copy(text);
+    }
+
+    fn paste_clipboard(&mut self) -> Option<String> {
+        self.clipboard.paste()
+    }
+
+    fn open_folder(&mut self, path: &Path) -> Result<(), String> {
+        open_directory_in_file_manager(path).map(|_| ())
+    }
+
+    fn run_kde_lockscreen_action(&mut self, action: KdeLockscreenAction) -> Result<String, String> {
+        match action {
+            KdeLockscreenAction::Enable => enable_kde_lockscreen_support(),
+            KdeLockscreenAction::Disable => disable_kde_lockscreen_support(),
+            KdeLockscreenAction::DisableMouseOverride => disable_kde_lockscreen_mouse_override(),
+        }
+    }
+
+    fn run_sddm_action(&mut self, action: SddmAction) {
+        match action {
+            SddmAction::Enable => self.platform.enable_sddm_gui(),
+            SddmAction::Disable => self.platform.disable_sddm_gui(),
+        }
+    }
+
+    fn save_config(&mut self, config: &AppConfig) -> Result<(), String> {
+        config.save_default().map_err(|e| e.to_string())
+    }
+}
+
+impl WlboardRuntime {
+    fn apply_effects(&mut self, effects: Vec<AppEffect>) {
+        execute_effects(&mut self.core, &mut self.backend, effects);
+    }
+
+    fn apply_and_redraw(&mut self, effects: Vec<AppEffect>) {
+        execute_effects(&mut self.core, &mut self.backend, effects);
+        self.backend.redraw_dirty(&mut self.core);
+    }
+
+    fn ensure_primary_seat(&mut self, qh: &QueueHandle<Self>) {
+        if self.backend.primary_seat.is_none()
+            && let Some(seat) = self.backend.seat_state.seats().next()
+        {
+            self.backend.primary_seat = Some(seat.clone());
+        }
+        if !self.backend.input_initialized
+            && let Some(seat) = self.backend.primary_seat.clone()
+        {
+            self.backend.input_initialized = true;
+            if let Some(ref mgr) = self.backend.vk_manager {
+                let vk = mgr.create_virtual_keyboard(&seat, qh, VirtualKeyboardData);
+                self.backend.input =
+                    InputManager::auto_select(Some(vk), self.core.state.active_layout());
+                self.core.state.input_backend_status = self.backend.input.status_detail();
+                self.backend.mark_dirty(SurfaceTarget::Settings);
+            }
+        }
+    }
+
+    fn resolve_seat(&mut self, qh: &QueueHandle<Self>) -> Option<wl_seat::WlSeat> {
+        if self.backend.primary_seat.is_none() {
+            self.ensure_primary_seat(qh);
+        }
+        self.backend
+            .primary_seat
+            .clone()
+            .or_else(|| self.backend.seat_state.seats().next())
+    }
+
+    /// Arm or disarm the single one-shot `calloop::Timer` strictly when needed
+    /// (active key repeat, debounced config save, or held-key stuck watchdog).
+    /// When idle, zero timers are armed so `epoll_pwait` generates **0 wakeups/sec**.
+    fn sync_dynamic_timer(&mut self) {
+        let Some(ref handle) = self.loop_handle else {
+            return;
+        };
+
+        let active_held = self.core.watchdog_active_keys();
+        let unaccounted = self.backend.has_unaccounted_held_keys(&active_held);
+        let desired = self.core.next_timer_deadline(unaccounted, Instant::now());
+
+        if desired == self.armed_deadline && (desired.is_none() == self.timer_token.is_none()) {
+            return;
+        }
+
+        if let Some(tok) = self.timer_token.take() {
+            handle.remove(tok);
+        }
+        self.armed_deadline = desired;
+
+        if let Some(at) = desired {
+            let dur = at.saturating_duration_since(Instant::now());
+            if let Ok(tok) = handle.insert_source(Timer::from_duration(dur), |_, _, app| {
+                app.timer_token = None;
+                app.armed_deadline = None;
+                app.periodic_tick();
+                TimeoutAction::Drop
+            }) {
+                self.timer_token = Some(tok);
+            }
+        }
+    }
+
+    fn periodic_tick(&mut self) {
+        let effects = self
+            .core
+            .periodic_tick(self.backend.has_held_keys(), Instant::now());
+        self.apply_effects(effects);
+    }
+
+    fn clamp_floating_keyboard_to_output(&mut self) {
+        if self.core.input_method_mode {
+            return;
+        }
+        let prev = self.core.state.config.window;
+        self.core
+            .state
+            .config
+            .window
+            .clamp_to_output(self.core.output_bounds);
+        let next = self.core.state.config.window;
+        if next != prev {
+            if let Some(ref mut kb) = self.backend.kb_surface
+                && let KeyboardSurfaceKind::Layer(ref layer) = kb.kind
+            {
+                layer.set_size(next.width, next.height);
+                layer.set_margin(next.y, 0, 0, next.x);
+                kb.dirty = true;
+                layer.commit();
+            }
+            self.core.mark_config_dirty(Instant::now());
+            self.backend.redraw_keyboard_if_needed(&self.core);
+        }
+    }
+
+    fn handle_platform_event(&mut self, ev: PlatformEvent) {
+        let open = self.backend.open_windows();
+        let effects = self.core.handle_platform_event(ev, open, Instant::now());
+        self.apply_and_redraw(effects);
+    }
+
+    fn handle_kb_press(&mut self, contact: ContactId, raw_p: Point, right_click: bool) {
+        let p = self.backend.map_kb_point(raw_p);
         let hit = self
+            .backend
             .kb_surface
             .as_ref()
             .and_then(|kb| kb.layout.hit_test(p));
@@ -1264,142 +1251,57 @@ impl WlboardRuntime {
         match hit {
             KeyboardHit::Resize(edge) => {
                 if contact == ContactId::Pointer {
-                    self.kb_drag = Some(KeyboardDragMode::Resize {
+                    self.backend.kb_drag = Some(KeyboardDragMode::Resize {
                         edge,
                         anchor_local: p,
-                        start_geom: self.state.config.window,
-                        start_im_offset_x: self.im_offset_x,
+                        start_geom: self.core.state.config.window,
+                        start_im_offset_x: self.backend.im_offset_x,
                         pending_frame: false,
                     });
                 }
             }
             KeyboardHit::DragHeader => {
-                self.kb_drag = Some(KeyboardDragMode::Move {
+                self.backend.kb_drag = Some(KeyboardDragMode::Move {
                     anchor_local: p,
                     pending_frame: false,
                 });
             }
-            KeyboardHit::ToolbarEsc => {
-                let esc = KeyboardViewLayout::esc_key_spec();
-                let cmds = self.state.press_grid_key(contact, &esc, false);
-                self.input.execute(&cmds);
-                self.mark_keyboard_dirty();
-            }
-            KeyboardHit::ToolbarLang(code) => {
-                self.apply_layout_change(&code, true);
-            }
-            KeyboardHit::ToolbarPanelCycle => {
-                if right_click && !self.input_method_mode {
-                    self.create_editor_surface(qh);
-                } else {
-                    self.state.cycle_panel();
-                    self.sync_tray_state();
-                    self.mark_config_dirty();
-                    self.mark_keyboard_dirty();
-                    self.mark_settings_dirty();
-                    self.mark_editor_dirty();
-                }
-            }
-            KeyboardHit::ToolbarOptions => {
-                if !self.input_method_mode {
-                    if self.settings_surface.is_some() {
-                        self.destroy_settings_surface();
-                    } else {
-                        self.create_settings_surface(qh);
-                    }
-                }
-            }
-            KeyboardHit::ToolbarHide => {
-                self.destroy_keyboard_surface();
-                return;
-            }
-            KeyboardHit::Key(idx) => {
-                let resolved = self
-                    .kb_surface
-                    .as_ref()
-                    .and_then(|kb| kb.layout.keys.get(idx))
-                    .map(|k| k.resolved.clone());
-                if let Some(resolved) = resolved {
-                    // Allow wlboard itself to type (and Ctrl+C/V/X/A) into focused inline Settings or Panel Editor fields!
-                    if let GridKeyAction::LayoutKey { keycode: kc }
-                    | GridKeyAction::FixedKey { keycode: kc } = resolved.grid.action
-                        && !matches!(resolved.grid.role, KeyRole::Modifier(_))
-                    {
-                        let shift = self.state.modifiers.effective_uppercase() || right_click;
-                        let ctrl = self
-                            .state
-                            .modifiers
-                            .is_active(wlboard_core::ModifierKind::Ctrl)
-                            || self.physical_ctrl_held;
-                        let clip = if ctrl && kc == KeyCode::V {
-                            self.clipboard.paste()
-                        } else {
-                            None
-                        };
-                        if self.settings_surface.is_some()
-                            && self.settings_view.focused_field.is_some()
-                        {
-                            let action = self.settings_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
-                                &mut self.state,
-                                &self.preset_store,
-                            );
-                            self.handle_settings_action(action, qh);
-                            return;
-                        }
-                        if self.editor_surface.is_some() && self.editor_view.focused_field.is_some()
-                        {
-                            let action = self.editor_view.handle_key_input(
-                                kc,
-                                shift,
-                                ctrl,
-                                clip.as_deref(),
-                                &mut self.state,
-                                &self.panel_store,
-                            );
-                            self.handle_editor_action(action, qh);
-                            return;
-                        }
-                    }
-
-                    let cmds = self.state.press_grid_key(contact, &resolved, right_click);
-                    self.input.execute(&cmds);
-
-                    if let GridKeyAction::LayoutKey { keycode: kc }
-                    | GridKeyAction::FixedKey { keycode: kc } = resolved.grid.action
-                        && !matches!(resolved.grid.role, KeyRole::Modifier(_))
-                        && (!self.input_method_mode || resolved.grid.role != KeyRole::Character)
-                    {
-                        self.repeat = Some(RepeatState {
-                            keycode: kc,
-                            next_fire: Instant::now() + REPEAT_INITIAL_DELAY,
-                        });
-                    }
-                    self.sync_tray_state();
-                    self.mark_keyboard_dirty();
-                }
+            other => {
+                let open = self.backend.open_windows();
+                let physical_ctrl = self.backend.physical_ctrl_held;
+                let effects = {
+                    let Some(ref kb) = self.backend.kb_surface else {
+                        return;
+                    };
+                    self.core.handle_keyboard_hit(
+                        other,
+                        &kb.layout,
+                        KeyboardHitContext {
+                            contact,
+                            right_click,
+                            physical_ctrl,
+                            open,
+                            now: Instant::now(),
+                        },
+                        || self.backend.clipboard.paste(),
+                    )
+                };
+                self.apply_and_redraw(effects);
             }
         }
-        self.redraw_dirty(qh);
     }
 
-    fn handle_kb_release(&mut self, contact: ContactId, qh: &QueueHandle<Self>) {
-        if self.kb_drag.take().is_some() {
-            self.mark_config_dirty();
-        }
-        self.repeat = None;
-        let cmds = self.state.release_contact(contact, Instant::now());
-        self.input.execute(&cmds);
-        self.mark_keyboard_dirty();
-        self.redraw_dirty(qh);
+    fn handle_kb_release(&mut self, contact: ContactId) {
+        let was_dragging = self.backend.kb_drag.take().is_some();
+        let effects = self
+            .core
+            .handle_keyboard_release(contact, was_dragging, Instant::now());
+        self.apply_and_redraw(effects);
     }
 
     fn handle_kb_motion(&mut self, raw_p: Point, conn: &Connection, qh: &QueueHandle<Self>) {
-        let p = self.map_kb_point(raw_p);
-        if let Some(drag) = self.kb_drag {
+        let p = self.backend.map_kb_point(raw_p);
+        if let Some(drag) = self.backend.kb_drag {
             match drag {
                 KeyboardDragMode::Move {
                     anchor_local,
@@ -1411,35 +1313,43 @@ impl WlboardRuntime {
                     let dx = (p.x - anchor_local.x).round() as i32;
                     let dy = (p.y - anchor_local.y).round() as i32;
                     if dx != 0 || dy != 0 {
-                        if self.input_method_mode {
+                        if self.core.input_method_mode {
                             let max_x = self
+                                .core
                                 .output_bounds
                                 .width
-                                .saturating_sub(self.state.config.window.width)
+                                .saturating_sub(self.core.state.config.window.width)
                                 as i32;
-                            let max_lift = (self.output_bounds.height / 3).max(40) as i32;
-                            let next_x = (self.im_offset_x + dx).clamp(0, max_x.max(0));
-                            let next_lift = (self.im_lift_y - dy).clamp(0, max_lift);
-                            if next_x != self.im_offset_x || next_lift != self.im_lift_y {
-                                self.im_offset_x = next_x;
-                                self.im_lift_y = next_lift;
-                                if let Some(ref mut kb) = self.kb_surface {
+                            let max_lift = (self.core.output_bounds.height / 3).max(40) as i32;
+                            let next_x = (self.backend.im_offset_x + dx).clamp(0, max_x.max(0));
+                            let next_lift = (self.backend.im_lift_y - dy).clamp(0, max_lift);
+                            if next_x != self.backend.im_offset_x
+                                || next_lift != self.backend.im_lift_y
+                            {
+                                self.backend.im_offset_x = next_x;
+                                self.backend.im_lift_y = next_lift;
+                                if let Some(ref mut kb) = self.backend.kb_surface {
                                     let surf = kb.kind.wl_surface().clone();
                                     surf.frame(qh, FrameCallbackData(surf.clone()));
                                     kb.dirty = true;
                                 }
-                                self.kb_drag = Some(KeyboardDragMode::Move {
+                                self.backend.kb_drag = Some(KeyboardDragMode::Move {
                                     anchor_local,
                                     pending_frame: true,
                                 });
-                                self.redraw_keyboard_if_needed(qh);
+                                self.backend.redraw_keyboard_if_needed(&self.core);
                             }
                             return;
                         }
 
-                        let next = clamp_move(self.state.config.window, dx, dy, self.output_bounds);
-                        self.state.config.window = next;
-                        if let Some(ref kb) = self.kb_surface
+                        let next = clamp_move(
+                            self.core.state.config.window,
+                            dx,
+                            dy,
+                            self.core.output_bounds,
+                        );
+                        self.core.state.config.window = next;
+                        if let Some(ref kb) = self.backend.kb_surface
                             && let KeyboardSurfaceKind::Layer(ref layer) = kb.kind
                         {
                             layer.set_margin(next.y, 0, 0, next.x);
@@ -1447,11 +1357,11 @@ impl WlboardRuntime {
                             surf.frame(qh, FrameCallbackData(surf.clone()));
                             layer.commit();
                         }
-                        self.kb_drag = Some(KeyboardDragMode::Move {
+                        self.backend.kb_drag = Some(KeyboardDragMode::Move {
                             anchor_local,
                             pending_frame: true,
                         });
-                        self.mark_config_dirty();
+                        self.core.mark_config_dirty(Instant::now());
                     }
                     return;
                 }
@@ -1468,13 +1378,14 @@ impl WlboardRuntime {
                     let dx = (p.x - anchor_local.x).round() as i32;
                     let dy = (p.y - anchor_local.y).round() as i32;
 
-                    if self.input_method_mode {
+                    if self.core.input_method_mode {
                         let max_w = self
+                            .core
                             .output_bounds
                             .width
                             .saturating_sub(16)
                             .max(MIN_WINDOW_WIDTH);
-                        let max_h = ((self.output_bounds.height * 52) / 100)
+                        let max_h = ((self.core.output_bounds.height * 52) / 100)
                             .max(240)
                             .max(MIN_WINDOW_HEIGHT);
                         let mut new_w = start_geom.width as i32;
@@ -1484,55 +1395,55 @@ impl WlboardRuntime {
                             new_w = (start_geom.width as i32 + dx)
                                 .clamp(MIN_WINDOW_WIDTH as i32, max_w as i32);
                         } else if edge.moves_left() {
-                            let cur_w = self.state.config.window.width as i32;
+                            let cur_w = self.core.state.config.window.width as i32;
                             new_w = (cur_w - dx).clamp(MIN_WINDOW_WIDTH as i32, max_w as i32);
                             let applied_dx = cur_w - new_w;
-                            new_x = (self.im_offset_x + applied_dx).clamp(
+                            new_x = (self.backend.im_offset_x + applied_dx).clamp(
                                 0,
-                                self.output_bounds.width.saturating_sub(new_w as u32) as i32,
+                                self.core.output_bounds.width.saturating_sub(new_w as u32) as i32,
                             );
                         }
                         if edge.moves_bottom() {
                             new_h = (start_geom.height as i32 + dy)
                                 .clamp(MIN_WINDOW_HEIGHT as i32, max_h as i32);
                         } else if edge.moves_top() {
-                            let cur_h = self.state.config.window.height as i32;
+                            let cur_h = self.core.state.config.window.height as i32;
                             new_h = (cur_h - dy).clamp(MIN_WINDOW_HEIGHT as i32, max_h as i32);
                         }
-                        if new_w as u32 != self.state.config.window.width
-                            || new_h as u32 != self.state.config.window.height
-                            || new_x != self.im_offset_x
+                        if new_w as u32 != self.core.state.config.window.width
+                            || new_h as u32 != self.core.state.config.window.height
+                            || new_x != self.backend.im_offset_x
                         {
-                            self.state.config.window.width = new_w as u32;
-                            self.state.config.window.height = new_h as u32;
-                            self.im_offset_x = new_x;
-                            if let Some(ref mut kb) = self.kb_surface {
+                            self.core.state.config.window.width = new_w as u32;
+                            self.core.state.config.window.height = new_h as u32;
+                            self.backend.im_offset_x = new_x;
+                            if let Some(ref mut kb) = self.backend.kb_surface {
                                 let surf = kb.kind.wl_surface().clone();
                                 surf.frame(qh, FrameCallbackData(surf.clone()));
                                 kb.dirty = true;
                             }
-                            self.kb_drag = Some(KeyboardDragMode::Resize {
+                            self.backend.kb_drag = Some(KeyboardDragMode::Resize {
                                 edge,
                                 anchor_local,
                                 start_geom,
                                 start_im_offset_x,
                                 pending_frame: true,
                             });
-                            self.mark_config_dirty();
-                            self.redraw_keyboard_if_needed(qh);
+                            self.core.mark_config_dirty(Instant::now());
+                            self.backend.redraw_keyboard_if_needed(&self.core);
                         }
                         return;
                     }
 
                     let base = if edge.moves_left() || edge.moves_top() {
-                        self.state.config.window
+                        self.core.state.config.window
                     } else {
                         start_geom
                     };
-                    let next = apply_resize(base, edge, dx, dy, self.output_bounds);
-                    if next != self.state.config.window {
-                        self.state.config.window = next;
-                        if let Some(ref mut kb) = self.kb_surface
+                    let next = apply_resize(base, edge, dx, dy, self.core.output_bounds);
+                    if next != self.core.state.config.window {
+                        self.core.state.config.window = next;
+                        if let Some(ref mut kb) = self.backend.kb_surface
                             && let KeyboardSurfaceKind::Layer(ref layer) = kb.kind
                         {
                             layer.set_size(next.width, next.height);
@@ -1542,15 +1453,15 @@ impl WlboardRuntime {
                             kb.dirty = true;
                             layer.commit();
                         }
-                        self.kb_drag = Some(KeyboardDragMode::Resize {
+                        self.backend.kb_drag = Some(KeyboardDragMode::Resize {
                             edge,
                             anchor_local,
                             start_geom,
                             start_im_offset_x,
                             pending_frame: true,
                         });
-                        self.mark_config_dirty();
-                        self.redraw_keyboard_if_needed(qh);
+                        self.core.mark_config_dirty(Instant::now());
+                        self.backend.redraw_keyboard_if_needed(&self.core);
                     }
                     return;
                 }
@@ -1558,6 +1469,7 @@ impl WlboardRuntime {
         }
 
         let hit = self
+            .backend
             .kb_surface
             .as_ref()
             .and_then(|kb| kb.layout.hit_test(p));
@@ -1576,180 +1488,16 @@ impl WlboardRuntime {
             Some(_) => CursorIcon::Pointer,
             None => CursorIcon::Default,
         };
-        if let Some(ref ptr) = self.pointer {
+        if let Some(ref ptr) = self.backend.pointer {
             let _ = ptr.set_cursor(conn, cursor);
         }
 
-        let new_hover_key = match &hit {
-            Some(KeyboardHit::Key(idx)) => self
-                .kb_surface
-                .as_ref()
-                .and_then(|kb| kb.layout.keys.get(*idx))
-                .map(|k| k.resolved.grid.id.clone()),
-            _ => None,
+        let effects = if let Some(ref kb) = self.backend.kb_surface {
+            self.core.update_keyboard_hover(hit.as_ref(), &kb.layout)
+        } else {
+            Vec::new()
         };
-        let new_hover_tb = match hit {
-            Some(
-                h @ (KeyboardHit::ToolbarEsc
-                | KeyboardHit::ToolbarLang(_)
-                | KeyboardHit::ToolbarPanelCycle
-                | KeyboardHit::ToolbarOptions
-                | KeyboardHit::ToolbarHide),
-            ) => Some(h),
-            _ => None,
-        };
-
-        if new_hover_key != self.state.hovered_key_id || new_hover_tb != self.hovered_toolbar {
-            self.state.hovered_key_id = new_hover_key;
-            self.hovered_toolbar = new_hover_tb;
-            self.mark_keyboard_dirty();
-            self.redraw_keyboard_if_needed(qh);
-        }
-    }
-
-    fn handle_settings_action(&mut self, action: SettingsAction, qh: &QueueHandle<Self>) {
-        match action {
-            SettingsAction::None | SettingsAction::StartWindowMove => {}
-            SettingsAction::Redraw => {
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::ConfigChanged => {
-                self.mark_config_dirty();
-                self.sync_tray_state();
-                self.mark_keyboard_dirty();
-                self.mark_settings_dirty();
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::LayoutChanged(code) => {
-                self.apply_layout_change(&code, true);
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::CopyText(txt) => {
-                self.clipboard.copy(&txt);
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::OpenFolder(dir) => {
-                if let Err(err) = open_directory_in_file_manager(&dir) {
-                    warn!("Failed opening folder {}: {err}", dir.display());
-                    self.settings_view.status_message = Some(format!("Open folder failed: {err}"));
-                }
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::OpenPanelEditor => {
-                self.create_editor_surface(qh);
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::EnableKdeLockscreen => {
-                match enable_kde_lockscreen_support() {
-                    Ok(msg) => {
-                        info!("KDE lockscreen setup updated: {msg}");
-                        self.settings_view.status_message = Some(msg);
-                    }
-                    Err(err) => {
-                        warn!("KDE lockscreen setup failed: {err}");
-                        self.settings_view.status_message = Some(format!("Setup failed: {err}"));
-                    }
-                }
-                self.settings_view.status_folder = None;
-                self.settings_view.refresh_system_status();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::DisableKdeLockscreen => {
-                match disable_kde_lockscreen_support() {
-                    Ok(msg) => {
-                        info!("KDE lockscreen disabled: {msg}");
-                        self.settings_view.status_message = Some(msg);
-                    }
-                    Err(err) => {
-                        warn!("Failed disabling KDE lockscreen: {err}");
-                        self.settings_view.status_message = Some(format!("Disable failed: {err}"));
-                    }
-                }
-                self.settings_view.status_folder = None;
-                self.settings_view.refresh_system_status();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::DisableKdeMouseOverride => {
-                match disable_kde_lockscreen_mouse_override() {
-                    Ok(msg) => {
-                        info!("KDE lockscreen mode updated: {msg}");
-                        self.settings_view.status_message = Some(msg);
-                    }
-                    Err(err) => {
-                        warn!("Failed disabling KDE mouse override: {err}");
-                        self.settings_view.status_message = Some(format!("Update failed: {err}"));
-                    }
-                }
-                self.settings_view.status_folder = None;
-                self.settings_view.refresh_system_status();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::EnableSddm => {
-                self.settings_view.status_message =
-                    Some("Requesting administrator permission for SDDM setup...".to_owned());
-                self.settings_view.status_folder = None;
-                self.platform.enable_sddm_gui();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::DisableSddm => {
-                self.settings_view.status_message =
-                    Some("Requesting administrator permission to disable SDDM...".to_owned());
-                self.settings_view.status_folder = None;
-                self.platform.disable_sddm_gui();
-                self.mark_settings_dirty();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::CloseSettings => {
-                self.destroy_settings_surface();
-                self.redraw_dirty(qh);
-            }
-            SettingsAction::QuitApp => {
-                self.running = false;
-            }
-        }
-    }
-
-    fn handle_editor_action(&mut self, action: PanelEditorAction, qh: &QueueHandle<Self>) {
-        match action {
-            PanelEditorAction::None | PanelEditorAction::StartWindowMove => {}
-            PanelEditorAction::Redraw => {
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            PanelEditorAction::PanelsChanged => {
-                self.mark_config_dirty();
-                self.sync_tray_state();
-                self.mark_keyboard_dirty();
-                self.mark_settings_dirty();
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            PanelEditorAction::CopyText(txt) => {
-                self.clipboard.copy(&txt);
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            PanelEditorAction::OpenFolder(dir) => {
-                if let Err(err) = open_directory_in_file_manager(&dir) {
-                    warn!("Failed opening panels folder {}: {err}", dir.display());
-                    self.editor_view.status_message = Some(format!("Open folder failed: {err}"));
-                }
-                self.mark_editor_dirty();
-                self.redraw_dirty(qh);
-            }
-            PanelEditorAction::CloseEditor => {
-                self.destroy_editor_surface();
-                self.redraw_dirty(qh);
-            }
-        }
+        self.apply_and_redraw(effects);
     }
 }
 
@@ -1790,30 +1538,30 @@ impl CompositorHandler for WlboardRuntime {
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        if let Some(ref mut kb) = self.kb_surface
+        if let Some(ref mut kb) = self.backend.kb_surface
             && kb.kind.wl_surface() == surface
         {
             kb.scale = new_factor.max(1);
             kb.dirty = true;
-            self.redraw_keyboard_if_needed(qh);
+            self.backend.redraw_keyboard_if_needed(&self.core);
         }
-        if let Some(ref mut s) = self.settings_surface
+        if let Some(ref mut s) = self.backend.settings_surface
             && s.window.wl_surface() == surface
         {
             s.scale = new_factor.max(1);
             s.dirty = true;
-            self.redraw_settings_if_needed(qh);
+            self.backend.redraw_settings_if_needed(&mut self.core);
         }
-        if let Some(ref mut e) = self.editor_surface
+        if let Some(ref mut e) = self.backend.editor_surface
             && e.window.wl_surface() == surface
         {
             e.scale = new_factor.max(1);
             e.dirty = true;
-            self.redraw_editor_if_needed(qh);
+            self.backend.redraw_editor_if_needed(&mut self.core);
         }
     }
 
@@ -1833,8 +1581,8 @@ impl CompositorHandler for WlboardRuntime {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if self.is_keyboard_surface(surface)
-            && let Some(ref mut drag) = self.kb_drag
+        if self.backend.is_keyboard_surface(surface)
+            && let Some(ref mut drag) = self.backend.kb_drag
         {
             match drag {
                 KeyboardDragMode::Move { pending_frame, .. }
@@ -1848,20 +1596,20 @@ impl CompositorHandler for WlboardRuntime {
     fn surface_enter(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        if let Some(info) = self.output_state.info(output)
+        if let Some(info) = self.backend.output_state.info(output)
             && let Some((w, h)) = info.logical_size
             && w > 0
             && h > 0
         {
-            self.output_bounds = OutputBounds {
+            self.core.output_bounds = OutputBounds {
                 width: w as u32,
                 height: h as u32,
             };
-            self.clamp_floating_keyboard_to_output(qh);
+            self.clamp_floating_keyboard_to_output();
         }
     }
 
@@ -1877,31 +1625,34 @@ impl CompositorHandler for WlboardRuntime {
 
 impl OutputHandler for WlboardRuntime {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.backend.output_state
     }
 
     fn new_output(
         &mut self,
         conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.primary_output.is_none() {
-            self.primary_output = Some(output.clone());
+        if self.backend.primary_output.is_none() {
+            self.backend.primary_output = Some(output.clone());
         }
-        if let Some(info) = self.output_state.info(&output)
+        if let Some(info) = self.backend.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
             && h > 0
         {
-            self.output_bounds = OutputBounds {
+            self.core.output_bounds = OutputBounds {
                 width: w as u32,
                 height: h as u32,
             };
         }
-        self.clamp_floating_keyboard_to_output(qh);
-        if self.input_method_mode && self.pending_im_show && self.kb_surface.is_none() {
-            self.create_keyboard_surface(qh);
+        self.clamp_floating_keyboard_to_output();
+        if self.core.input_method_mode
+            && self.backend.pending_im_show
+            && self.backend.kb_surface.is_none()
+        {
+            self.backend.show_keyboard(&mut self.core);
             let _ = conn.flush();
         }
     }
@@ -1909,25 +1660,28 @@ impl OutputHandler for WlboardRuntime {
     fn update_output(
         &mut self,
         conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.primary_output.is_none() {
-            self.primary_output = Some(output.clone());
+        if self.backend.primary_output.is_none() {
+            self.backend.primary_output = Some(output.clone());
         }
-        if let Some(info) = self.output_state.info(&output)
+        if let Some(info) = self.backend.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
             && h > 0
         {
-            self.output_bounds = OutputBounds {
+            self.core.output_bounds = OutputBounds {
                 width: w as u32,
                 height: h as u32,
             };
         }
-        self.clamp_floating_keyboard_to_output(qh);
-        if self.input_method_mode && self.pending_im_show && self.kb_surface.is_none() {
-            self.create_keyboard_surface(qh);
+        self.clamp_floating_keyboard_to_output();
+        if self.core.input_method_mode
+            && self.backend.pending_im_show
+            && self.backend.kb_surface.is_none()
+        {
+            self.backend.show_keyboard(&mut self.core);
             let _ = conn.flush();
         }
     }
@@ -1938,117 +1692,123 @@ impl OutputHandler for WlboardRuntime {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.primary_output.as_ref() == Some(&output) {
-            self.primary_output = self.output_state.outputs().find(|o| o != &output);
+        if self.backend.primary_output.as_ref() == Some(&output) {
+            self.backend.primary_output =
+                self.backend.output_state.outputs().find(|o| o != &output);
         }
     }
 }
 
 impl LayerShellHandler for WlboardRuntime {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.destroy_keyboard_surface();
+        self.backend.hide_keyboard(&mut self.core);
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         _layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
         if configure.new_size.0 >= MIN_WINDOW_WIDTH {
-            self.state.config.window.width = configure.new_size.0;
+            self.core.state.config.window.width = configure.new_size.0;
         }
         if configure.new_size.1 >= MIN_WINDOW_HEIGHT {
-            self.state.config.window.height = configure.new_size.1;
+            self.core.state.config.window.height = configure.new_size.1;
         }
-        if let Some(ref mut kb) = self.kb_surface {
+        if let Some(ref mut kb) = self.backend.kb_surface {
             kb.configured = true;
             kb.dirty = true;
         }
-        self.redraw_keyboard_if_needed(qh);
+        self.backend.redraw_keyboard_if_needed(&self.core);
     }
 }
 
 impl WindowHandler for WlboardRuntime {
-    fn request_close(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, window: &Window) {
+    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
         if self
+            .backend
             .settings_surface
             .as_ref()
             .is_some_and(|s| s.window.wl_surface() == window.wl_surface())
         {
-            self.destroy_settings_surface();
+            self.backend.close_settings(&mut self.core);
         } else if self
+            .backend
             .editor_surface
             .as_ref()
             .is_some_and(|e| e.window.wl_surface() == window.wl_surface())
         {
-            self.destroy_editor_surface();
+            self.backend.close_editor(&mut self.core);
         }
-        self.redraw_dirty(qh);
+        self.backend.redraw_dirty(&mut self.core);
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         window: &Window,
         configure: WindowConfigure,
         _serial: u32,
     ) {
         if self
+            .backend
             .settings_surface
             .as_ref()
             .is_some_and(|s| s.window.wl_surface() == window.wl_surface())
         {
             if let Some(w) = configure.new_size.0 {
-                self.settings_view.width = (w.get() as f32).max(640.0);
+                self.core.settings_view.width = (w.get() as f32).max(640.0);
             }
             if let Some(h) = configure.new_size.1 {
-                self.settings_view.height = (h.get() as f32).max(540.0);
+                self.core.settings_view.height = (h.get() as f32).max(540.0);
             }
-            if let Some(ref mut s) = self.settings_surface {
+            if let Some(ref mut s) = self.backend.settings_surface {
                 s.configured = true;
                 s.dirty = true;
             }
-            self.redraw_settings_if_needed(qh);
+            self.backend.redraw_settings_if_needed(&mut self.core);
         } else if self
+            .backend
             .editor_surface
             .as_ref()
             .is_some_and(|e| e.window.wl_surface() == window.wl_surface())
         {
             if let Some(w) = configure.new_size.0 {
-                self.editor_view.width = (w.get() as f32).max(780.0);
+                self.core.editor_view.width = (w.get() as f32).max(780.0);
             }
             if let Some(h) = configure.new_size.1 {
-                self.editor_view.height = (h.get() as f32).max(500.0);
+                self.core.editor_view.height = (h.get() as f32).max(500.0);
             }
-            if let Some(ref mut e) = self.editor_surface {
+            if let Some(ref mut e) = self.backend.editor_surface {
                 e.configured = true;
                 e.dirty = true;
             }
-            self.redraw_editor_if_needed(qh);
+            self.backend.redraw_editor_if_needed(&mut self.core);
         }
     }
 }
 
 impl SeatHandler for WlboardRuntime {
     fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
+        &mut self.backend.seat_state
     }
 
     fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
-        if self.primary_seat.is_none() {
-            self.primary_seat = Some(seat.clone());
+        if self.backend.primary_seat.is_none() {
+            self.backend.primary_seat = Some(seat.clone());
         }
-        if !self.input_initialized {
-            self.input_initialized = true;
-            if let Some(ref mgr) = self.vk_manager {
+        if !self.backend.input_initialized {
+            self.backend.input_initialized = true;
+            if let Some(ref mgr) = self.backend.vk_manager {
                 let vk = mgr.create_virtual_keyboard(&seat, qh, VirtualKeyboardData);
-                self.input = InputManager::auto_select(Some(vk), self.state.active_layout());
-                self.state.input_backend_status = self.input.status_detail();
-                self.mark_settings_dirty();
+                self.backend.input =
+                    InputManager::auto_select(Some(vk), self.core.state.active_layout());
+                self.core.state.input_backend_status = self.backend.input.status_detail();
+                self.backend.mark_dirty(SurfaceTarget::Settings);
             }
         }
     }
@@ -2060,31 +1820,31 @@ impl SeatHandler for WlboardRuntime {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if self.primary_seat.is_none() {
-            self.primary_seat = Some(seat.clone());
+        if self.backend.primary_seat.is_none() {
+            self.backend.primary_seat = Some(seat.clone());
             self.ensure_primary_seat(qh);
         }
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            let cursor_surface = self.compositor_state.create_surface(qh);
-            if let Ok(ptr) = self.seat_state.get_pointer_with_theme::<Self, ()>(
+        if capability == Capability::Pointer && self.backend.pointer.is_none() {
+            let cursor_surface = self.backend.compositor_state.create_surface(qh);
+            if let Ok(ptr) = self.backend.seat_state.get_pointer_with_theme::<Self, ()>(
                 qh,
                 &seat,
-                self.shm.wl_shm(),
+                self.backend.shm.wl_shm(),
                 cursor_surface,
                 ThemeSpec::default(),
             ) {
-                self.pointer = Some(ptr);
+                self.backend.pointer = Some(ptr);
             }
         }
         if capability == Capability::Touch
-            && self.touch.is_none()
-            && let Ok(t) = self.seat_state.get_touch(qh, &seat)
+            && self.backend.touch.is_none()
+            && let Ok(t) = self.backend.seat_state.get_touch(qh, &seat)
         {
-            self.touch = Some(t);
+            self.backend.touch = Some(t);
         }
-        if capability == Capability::Keyboard && self.wl_keyboard.is_none() {
+        if capability == Capability::Keyboard && self.backend.wl_keyboard.is_none() {
             let kbd = seat.get_keyboard(qh, RawKeyboardData);
-            self.wl_keyboard = Some(kbd);
+            self.backend.wl_keyboard = Some(kbd);
         }
     }
 
@@ -2096,16 +1856,24 @@ impl SeatHandler for WlboardRuntime {
         capability: Capability,
     ) {
         if capability == Capability::Pointer {
-            self.pointer = None;
+            self.backend.pointer = None;
         }
         if capability == Capability::Touch
-            && let Some(t) = self.touch.take()
+            && let Some(t) = self.backend.touch.take()
         {
+            self.backend.input_tracker.clear_touches();
             t.release();
         }
         if capability == Capability::Keyboard
-            && let Some(k) = self.wl_keyboard.take()
+            && let Some(k) = self.backend.wl_keyboard.take()
         {
+            self.backend.input_tracker.clear_keyboard_focus();
+            self.backend.physical_keymap = None;
+            self.backend.physical_shift_held = false;
+            self.backend.physical_caps_lock = false;
+            self.backend.physical_ctrl_held = false;
+            self.backend.physical_altgr_held = false;
+            self.backend.physical_group = 0;
             k.release();
         }
     }
@@ -2124,41 +1892,40 @@ impl PointerHandler for WlboardRuntime {
     ) {
         for ev in events {
             let p = Point::new(ev.position.0 as f32, ev.position.1 as f32);
-            if self.is_keyboard_surface(&ev.surface) {
+            if self.backend.is_keyboard_surface(&ev.surface) {
                 match ev.kind {
                     PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
                         self.handle_kb_motion(p, conn, qh);
                     }
                     PointerEventKind::Leave { .. } => {
-                        if self.kb_drag.is_none() {
-                            self.state.hovered_key_id = None;
-                            self.hovered_toolbar = None;
-                            self.handle_kb_release(ContactId::Pointer, qh);
+                        if self.backend.kb_drag.is_none() {
+                            let effects = self.core.handle_keyboard_leave(Instant::now());
+                            self.apply_and_redraw(effects);
                         }
                     }
                     PointerEventKind::Press { button, .. }
                         if button == BTN_LEFT || button == BTN_RIGHT =>
                     {
-                        self.handle_kb_press(ContactId::Pointer, p, button == BTN_RIGHT, qh);
+                        self.handle_kb_press(ContactId::Pointer, p, button == BTN_RIGHT);
                     }
                     PointerEventKind::Release { button, .. }
                         if button == BTN_LEFT || button == BTN_RIGHT =>
                     {
-                        self.handle_kb_release(ContactId::Pointer, qh);
+                        self.handle_kb_release(ContactId::Pointer);
                     }
                     _ => {}
                 }
-            } else if self.is_settings_surface(&ev.surface) {
+            } else if self.backend.is_settings_surface(&ev.surface) {
                 match ev.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        if let Some(ref ptr) = self.pointer {
+                        if let Some(ref ptr) = self.backend.pointer {
                             let cursor = if let Some((_, c)) = detect_window_resize_edge(
                                 p,
-                                self.settings_view.width,
-                                self.settings_view.height,
+                                self.core.settings_view.width,
+                                self.core.settings_view.height,
                             ) {
                                 c
-                            } else if self.settings_view.is_header_drag_area(p) {
+                            } else if self.core.settings_view.is_header_drag_area(p) {
                                 CursorIcon::Grab
                             } else {
                                 CursorIcon::Default
@@ -2166,57 +1933,48 @@ impl PointerHandler for WlboardRuntime {
                             let _ = ptr.set_cursor(conn, cursor);
                         }
                         if matches!(ev.kind, PointerEventKind::Motion { .. }) {
-                            let action = self.settings_view.pointer_motion(p, &mut self.state);
-                            self.handle_settings_action(action, qh);
+                            let effects = self.core.settings_pointer_motion(p, Instant::now());
+                            self.apply_and_redraw(effects);
                         }
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
                         if let Some((edge, _)) = detect_window_resize_edge(
                             p,
-                            self.settings_view.width,
-                            self.settings_view.height,
+                            self.core.settings_view.width,
+                            self.core.settings_view.height,
                         ) && let Some(seat) = self.resolve_seat(qh)
-                            && let Some(ref s) = self.settings_surface
+                            && let Some(ref s) = self.backend.settings_surface
                         {
                             s.window.resize(&seat, serial, edge);
                             let _ = conn.flush();
                             continue;
                         }
-                        let prev_focus = self.settings_view.focused_field;
-                        let action =
-                            self.settings_view
-                                .pointer_down(p, &mut self.state, &self.preset_store);
-                        if action == SettingsAction::StartWindowMove {
-                            if let Some(seat) = self.resolve_seat(qh)
-                                && let Some(ref s) = self.settings_surface
-                            {
-                                s.window.move_(&seat, serial);
-                                let _ = conn.flush();
-                            }
-                            if prev_focus != self.settings_view.focused_field {
-                                self.mark_settings_dirty();
-                                self.redraw_settings_if_needed(qh);
-                            }
-                            continue;
+                        let outcome = self.core.settings_pointer_down(p, Instant::now());
+                        if outcome.start_window_move
+                            && let Some(seat) = self.resolve_seat(qh)
+                            && let Some(ref s) = self.backend.settings_surface
+                        {
+                            s.window.move_(&seat, serial);
+                            let _ = conn.flush();
                         }
-                        self.handle_settings_action(action, qh);
+                        self.apply_and_redraw(outcome.effects);
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                        self.settings_view.pointer_up();
+                        self.core.settings_pointer_up();
                     }
                     _ => {}
                 }
-            } else if self.is_editor_surface(&ev.surface) {
+            } else if self.backend.is_editor_surface(&ev.surface) {
                 match ev.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        if let Some(ref ptr) = self.pointer {
+                        if let Some(ref ptr) = self.backend.pointer {
                             let cursor = if let Some((_, c)) = detect_window_resize_edge(
                                 p,
-                                self.editor_view.width,
-                                self.editor_view.height,
+                                self.core.editor_view.width,
+                                self.core.editor_view.height,
                             ) {
                                 c
-                            } else if self.editor_view.is_header_drag_area(p) {
+                            } else if self.core.editor_view.is_header_drag_area(p) {
                                 CursorIcon::Grab
                             } else {
                                 CursorIcon::Default
@@ -2224,46 +1982,35 @@ impl PointerHandler for WlboardRuntime {
                             let _ = ptr.set_cursor(conn, cursor);
                         }
                         if matches!(ev.kind, PointerEventKind::Motion { .. }) {
-                            let action = self.editor_view.pointer_motion(p);
-                            self.handle_editor_action(action, qh);
+                            let effects = self.core.editor_pointer_motion(p, Instant::now());
+                            self.apply_and_redraw(effects);
                         }
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
                         if let Some((edge, _)) = detect_window_resize_edge(
                             p,
-                            self.editor_view.width,
-                            self.editor_view.height,
+                            self.core.editor_view.width,
+                            self.core.editor_view.height,
                         ) && let Some(seat) = self.resolve_seat(qh)
-                            && let Some(ref e) = self.editor_surface
+                            && let Some(ref e) = self.backend.editor_surface
                         {
                             e.window.resize(&seat, serial, edge);
                             let _ = conn.flush();
                             continue;
                         }
-                        let prev_focus = self.editor_view.focused_field;
-                        let action =
-                            self.editor_view
-                                .pointer_down(p, &mut self.state, &self.panel_store);
-                        if action == PanelEditorAction::StartWindowMove {
-                            if let Some(seat) = self.resolve_seat(qh)
-                                && let Some(ref e) = self.editor_surface
-                            {
-                                e.window.move_(&seat, serial);
-                                let _ = conn.flush();
-                            }
-                            if prev_focus != self.editor_view.focused_field {
-                                self.mark_editor_dirty();
-                                self.redraw_editor_if_needed(qh);
-                            }
-                            continue;
+                        let outcome = self.core.editor_pointer_down(p, Instant::now());
+                        if outcome.start_window_move
+                            && let Some(seat) = self.resolve_seat(qh)
+                            && let Some(ref e) = self.backend.editor_surface
+                        {
+                            e.window.move_(&seat, serial);
+                            let _ = conn.flush();
                         }
-                        self.handle_editor_action(action, qh);
+                        self.apply_and_redraw(outcome.effects);
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                        let action = self
-                            .editor_view
-                            .pointer_up(&mut self.state, &self.panel_store);
-                        self.handle_editor_action(action, qh);
+                        let effects = self.core.editor_pointer_up(Instant::now());
+                        self.apply_and_redraw(effects);
                     }
                     _ => {}
                 }
@@ -2285,64 +2032,66 @@ impl TouchHandler for WlboardRuntime {
         position: (f64, f64),
     ) {
         let p = Point::new(position.0 as f32, position.1 as f32);
-        if self.is_keyboard_surface(&surface) {
-            self.handle_kb_press(ContactId::Touch(id), p, false, qh);
-        } else if self.is_settings_surface(&surface) {
-            let prev_focus = self.settings_view.focused_field;
-            let action = self
-                .settings_view
-                .pointer_down(p, &mut self.state, &self.preset_store);
-            if action == SettingsAction::StartWindowMove {
-                if let Some(seat) = self.resolve_seat(qh)
-                    && let Some(ref s) = self.settings_surface
+        let open = self.backend.open_surfaces();
+        let Some(target) = self
+            .backend
+            .input_tracker
+            .on_touch_down(id, surface.id(), &open)
+        else {
+            return;
+        };
+        match target {
+            SurfaceTarget::Keyboard => {
+                self.handle_kb_press(ContactId::Touch(id), p, false);
+            }
+            SurfaceTarget::Settings => {
+                let outcome = self.core.settings_pointer_down(p, Instant::now());
+                if outcome.start_window_move
+                    && let Some(seat) = self.resolve_seat(qh)
+                    && let Some(ref s) = self.backend.settings_surface
                 {
                     s.window.move_(&seat, serial);
                     let _ = conn.flush();
                 }
-                if prev_focus != self.settings_view.focused_field {
-                    self.mark_settings_dirty();
-                    self.redraw_settings_if_needed(qh);
-                }
-                return;
+                self.apply_and_redraw(outcome.effects);
             }
-            self.handle_settings_action(action, qh);
-        } else if self.is_editor_surface(&surface) {
-            let prev_focus = self.editor_view.focused_field;
-            let action = self
-                .editor_view
-                .pointer_down(p, &mut self.state, &self.panel_store);
-            if action == PanelEditorAction::StartWindowMove {
-                if let Some(seat) = self.resolve_seat(qh)
-                    && let Some(ref e) = self.editor_surface
+            SurfaceTarget::Editor => {
+                let outcome = self.core.editor_pointer_down(p, Instant::now());
+                if outcome.start_window_move
+                    && let Some(seat) = self.resolve_seat(qh)
+                    && let Some(ref e) = self.backend.editor_surface
                 {
                     e.window.move_(&seat, serial);
                     let _ = conn.flush();
                 }
-                if prev_focus != self.editor_view.focused_field {
-                    self.mark_editor_dirty();
-                    self.redraw_editor_if_needed(qh);
-                }
-                return;
+                self.apply_and_redraw(outcome.effects);
             }
-            self.handle_editor_action(action, qh);
         }
     }
 
     fn up(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         _serial: u32,
         _time: u32,
         id: i32,
     ) {
-        self.settings_view.pointer_up();
-        let ed_act = self
-            .editor_view
-            .pointer_up(&mut self.state, &self.panel_store);
-        self.handle_editor_action(ed_act, qh);
-        self.handle_kb_release(ContactId::Touch(id), qh);
+        let open = self.backend.open_surfaces();
+        match self.backend.input_tracker.on_touch_up(id, &open) {
+            Some(SurfaceTarget::Keyboard) => {
+                self.handle_kb_release(ContactId::Touch(id));
+            }
+            Some(SurfaceTarget::Settings) => {
+                self.core.settings_pointer_up();
+            }
+            Some(SurfaceTarget::Editor) => {
+                let effects = self.core.editor_pointer_up(Instant::now());
+                self.apply_and_redraw(effects);
+            }
+            None => {}
+        }
     }
 
     fn motion(
@@ -2351,18 +2100,26 @@ impl TouchHandler for WlboardRuntime {
         qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         _time: u32,
-        _id: i32,
+        id: i32,
         position: (f64, f64),
     ) {
         let p = Point::new(position.0 as f32, position.1 as f32);
-        if self.kb_drag.is_some() {
-            self.handle_kb_motion(p, conn, qh);
-        } else if self.editor_surface.is_some() {
-            let action = self.editor_view.pointer_motion(p);
-            self.handle_editor_action(action, qh);
-        } else if self.settings_surface.is_some() {
-            let action = self.settings_view.pointer_motion(p, &mut self.state);
-            self.handle_settings_action(action, qh);
+        let open = self.backend.open_surfaces();
+        match self.backend.input_tracker.on_touch_motion(id, &open) {
+            Some(SurfaceTarget::Keyboard) => {
+                if self.backend.kb_drag.is_some() {
+                    self.handle_kb_motion(p, conn, qh);
+                }
+            }
+            Some(SurfaceTarget::Settings) => {
+                let effects = self.core.settings_pointer_motion(p, Instant::now());
+                self.apply_and_redraw(effects);
+            }
+            Some(SurfaceTarget::Editor) => {
+                let effects = self.core.editor_pointer_motion(p, Instant::now());
+                self.apply_and_redraw(effects);
+            }
+            None => {}
         }
     }
 
@@ -2387,23 +2144,23 @@ impl TouchHandler for WlboardRuntime {
     ) {
     }
 
-    fn cancel(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
-        self.kb_drag = None;
-        self.release_all_keys();
-        self.mark_keyboard_dirty();
-        self.redraw_dirty(qh);
+    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
+        self.backend.input_tracker.clear_touches();
+        self.backend.kb_drag = None;
+        let effects = self.core.cancel_all_interactions();
+        self.apply_and_redraw(effects);
     }
 }
 
 impl ShmHandler for WlboardRuntime {
     fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm
+        &mut self.backend.shm
     }
 }
 
 impl ProvidesRegistryState for WlboardRuntime {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
+        &mut self.backend.registry_state
     }
     registry_handlers![OutputState, SeatState];
 }
@@ -2419,9 +2176,44 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
         _proxy: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _conn: &Connection,
-        qh: &QueueHandle<WlboardRuntime>,
+        _qh: &QueueHandle<WlboardRuntime>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(
+                    format,
+                    wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)
+                ) && size > 0
+                {
+                    let max_bytes = u64::from(size.min(4 * 1024 * 1024));
+                    let mut buf = Vec::new();
+                    let mut file = std::fs::File::from(fd);
+                    if file.by_ref().take(max_bytes).read_to_end(&mut buf).is_ok() {
+                        let text = String::from_utf8_lossy(&buf);
+                        let mut keymap = ActiveKeymap::from_xkb_keymap(text.trim_end_matches('\0'));
+                        if !keymap.is_empty() {
+                            keymap.set_active_group(state.backend.physical_group);
+                            state.backend.input.set_system_keymap(keymap.clone());
+                            state.backend.physical_keymap = Some(keymap);
+                            debug!("Loaded active Wayland XKB keymap ({size} bytes)");
+                        }
+                    }
+                }
+            }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.backend.input_tracker.on_keyboard_enter(surface.id());
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if state.backend.input_tracker.on_keyboard_leave(&surface.id()) {
+                    state.backend.physical_shift_held = false;
+                    state.backend.physical_ctrl_held = false;
+                    state.backend.physical_altgr_held = false;
+                }
+                if state.backend.is_editor_surface(&surface) {
+                    let effects = state.core.editor_focus_out(Instant::now());
+                    state.apply_and_redraw(effects);
+                }
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: wl_state,
@@ -2433,47 +2225,71 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WlboardRuntime> for RawKeyboardData {
                 );
                 let kc = KeyCode(key as u16);
                 if kc == KeyCode::LEFTSHIFT || kc == KeyCode::RIGHTSHIFT {
-                    state.physical_shift_held = pressed;
+                    state.backend.physical_shift_held = pressed;
                     return;
                 }
                 if kc == KeyCode::LEFTCTRL || kc == KeyCode::RIGHTCTRL {
-                    state.physical_ctrl_held = pressed;
+                    state.backend.physical_ctrl_held = pressed;
+                    return;
+                }
+                if kc == KeyCode::RIGHTALT {
+                    state.backend.physical_altgr_held = pressed;
                     return;
                 }
                 if pressed {
-                    let clip = if state.physical_ctrl_held && kc == KeyCode::V {
-                        state.clipboard.paste()
-                    } else {
-                        None
+                    let open = state.backend.open_surfaces();
+                    let Some(target) = state.backend.input_tracker.keyboard_target(&open) else {
+                        return;
                     };
-                    if state.editor_surface.is_some()
-                        && (state.editor_view.focused_field.is_some() || kc == KeyCode::DELETE)
-                    {
-                        let action = state.editor_view.handle_key_input(
+                    let text = KeyText::from_keymap(
+                        state.backend.physical_keymap.as_ref(),
+                        kc,
+                        state.backend.physical_shift_held,
+                        state.backend.physical_caps_lock,
+                        state.backend.physical_altgr_held,
+                    );
+                    let now = Instant::now();
+                    let effects = match target {
+                        KeyboardInputTarget::Editor => state.core.handle_editor_key_event(
                             kc,
-                            state.physical_shift_held,
-                            state.physical_ctrl_held,
-                            clip.as_deref(),
-                            &mut state.state,
-                            &state.panel_store,
-                        );
-                        state.handle_editor_action(action, qh);
-                    } else if state.settings_surface.is_some() {
-                        let action = state.settings_view.handle_key_input(
+                            state.backend.physical_shift_held,
+                            state.backend.physical_ctrl_held,
+                            text,
+                            now,
+                            || state.backend.clipboard.paste(),
+                        ),
+                        KeyboardInputTarget::Settings => state.core.handle_settings_key_event(
                             kc,
-                            state.physical_shift_held,
-                            state.physical_ctrl_held,
-                            clip.as_deref(),
-                            &mut state.state,
-                            &state.preset_store,
-                        );
-                        state.handle_settings_action(action, qh);
-                    }
+                            state.backend.physical_shift_held,
+                            state.backend.physical_ctrl_held,
+                            text,
+                            now,
+                            || state.backend.clipboard.paste(),
+                        ),
+                    };
+                    state.apply_and_redraw(effects);
                 }
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                state.physical_shift_held = (mods_depressed & 1) != 0;
-                state.physical_ctrl_held = (mods_depressed & 4) != 0;
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                let active_mods = mods_depressed | mods_latched;
+                state.backend.physical_shift_held = (active_mods & 1) != 0;
+                state.backend.physical_caps_lock = (mods_locked & 2) != 0;
+                state.backend.physical_ctrl_held = (active_mods & 4) != 0;
+                state.backend.physical_altgr_held = (active_mods & 128) != 0;
+                let group = group as usize;
+                if state.backend.physical_group != group {
+                    state.backend.physical_group = group;
+                    if let Some(ref mut km) = state.backend.physical_keymap {
+                        km.set_active_group(group);
+                        state.backend.input.set_system_keymap(km.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -2513,7 +2329,7 @@ impl Dispatch2<ZwpInputMethodV1, WlboardRuntime> for InputMethodData {
         _proxy: &ZwpInputMethodV1,
         event: zwp_input_method_v1::Event,
         conn: &Connection,
-        qh: &QueueHandle<WlboardRuntime>,
+        _qh: &QueueHandle<WlboardRuntime>,
     ) {
         match event {
             zwp_input_method_v1::Event::Activate { id } => {
@@ -2529,24 +2345,26 @@ impl Dispatch2<ZwpInputMethodV1, WlboardRuntime> for InputMethodData {
                     "zwp_input_method_v1::Activate on Lockscreen/SDDM — showing virtual keyboard"
                 );
                 // Reload latest user theme, languages, and panels so Lockscreen matches desktop settings.
-                let latest_cfg = AppConfig::load_default();
-                let mut refreshed =
-                    KeyboardState::new(latest_cfg, &state.preset_store, &state.panel_store);
-                refreshed.input_method_mode = true;
-                refreshed.input_backend_status = state.input.status_detail();
-                state.state = refreshed;
+                state
+                    .core
+                    .reload_for_input_method_activation(state.backend.input.status_detail());
 
-                state.input.activate_input_method(id);
-                state.create_keyboard_surface(qh);
-                state.mark_keyboard_dirty();
-                state.redraw_keyboard_if_needed(qh);
+                state.backend.input.activate_input_method(id);
+                state.backend.show_keyboard(&mut state.core);
+                state.backend.mark_dirty(SurfaceTarget::Keyboard);
+                state.backend.redraw_keyboard_if_needed(&state.core);
                 let _ = conn.flush();
             }
             zwp_input_method_v1::Event::Deactivate { context } => {
                 info!("zwp_input_method_v1::Deactivate received — hiding virtual keyboard");
-                context.destroy();
-                state.input.deactivate_input_method();
-                state.destroy_keyboard_surface();
+                if !state
+                    .backend
+                    .input
+                    .deactivate_input_method_context(&context)
+                {
+                    context.destroy();
+                }
+                state.backend.hide_keyboard(&mut state.core);
                 let _ = conn.flush();
             }
             _ => {}
@@ -2572,7 +2390,7 @@ impl Dispatch2<ZwpInputMethodContextV1, WlboardRuntime> for InputMethodData {
         _qh: &QueueHandle<WlboardRuntime>,
     ) {
         if let zwp_input_method_context_v1::Event::CommitState { serial } = event {
-            state.input.update_input_method_serial(serial);
+            state.backend.input.update_input_method_serial(serial);
         }
     }
 }
@@ -2603,3 +2421,240 @@ impl Dispatch2<ZwpInputPanelSurfaceV1, WlboardRuntime> for InputMethodData {
 
 delegate_registry!(WlboardRuntime);
 delegate_dispatch2!(WlboardRuntime);
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use wlboard_core::{KeyboardState, PanelStore, PresetStore};
+
+    use super::*;
+    use crate::panel_editor::{PanelEditorAction, PanelEditorView};
+    use crate::settings_view::{FocusedField, SettingsView};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn keyboard_input_routes_only_to_focused_surface_and_delete_in_settings_preserves_editor() {
+        let open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        // No focus yet, overlay focus, and unknown surface focus must never route to Settings/Editor.
+        assert_eq!(tracker.keyboard_target(&open), None);
+        tracker.on_keyboard_enter(1);
+        assert_eq!(tracker.keyboard_target(&open), None);
+        tracker.on_keyboard_enter(99);
+        assert_eq!(tracker.keyboard_target(&open), None);
+
+        // Set up real Settings + Panel Editor state with a selected key in the editor.
+        let temp_root = std::env::temp_dir().join(format!(
+            "wlboard_wayland_route_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _cleanup = TempDirGuard(temp_root.clone());
+        let preset_store = PresetStore::with_dir(temp_root.join("presets"));
+        let panel_store = PanelStore::with_dir(temp_root.join("panels"));
+        let mut kb_state = KeyboardState::new(AppConfig::default(), &preset_store, &panel_store);
+        let mut settings_view = SettingsView::new(&kb_state.config.appearance);
+        settings_view.focused_field = Some(FocusedField::PresetName);
+        settings_view.preset_name_input = "MyPreset".to_owned();
+        let mut editor_view = PanelEditorView::new(&kb_state);
+        assert!(editor_view.selected_key_idx.is_some());
+        let initial_key_count = editor_view.editing_panel.keys.len();
+
+        // Focusing Settings and pressing Delete must NEVER route to Panel Editor or delete a key.
+        tracker.on_keyboard_enter(2);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Settings)
+        );
+        match tracker.keyboard_target(&open) {
+            Some(KeyboardInputTarget::Settings) => {
+                let _ = settings_view.handle_key_input(
+                    KeyCode::DELETE,
+                    false,
+                    false,
+                    None,
+                    &mut kb_state,
+                    &preset_store,
+                );
+            }
+            Some(KeyboardInputTarget::Editor) => {
+                let _ = editor_view.handle_key_input(
+                    KeyCode::DELETE,
+                    false,
+                    false,
+                    None,
+                    &mut kb_state,
+                    &panel_store,
+                );
+            }
+            None => {}
+        }
+        assert_eq!(
+            editor_view.editing_panel.keys.len(),
+            initial_key_count,
+            "Delete while Settings is focused must not delete a key in Panel Editor"
+        );
+        assert!(
+            !temp_root.join("panels").exists(),
+            "Panel Editor must not save a panel when Settings has focus"
+        );
+
+        // Moving focus to Panel Editor routes Delete to the editor and deletes the selected key.
+        tracker.on_keyboard_enter(3);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+        // Stale Leave for Settings (2) must not clobber active Editor (3) focus.
+        assert!(!tracker.on_keyboard_leave(&2));
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+        if tracker.keyboard_target(&open) == Some(KeyboardInputTarget::Editor) {
+            let action = editor_view.handle_key_input(
+                KeyCode::DELETE,
+                false,
+                false,
+                None,
+                &mut kb_state,
+                &panel_store,
+            );
+            assert_eq!(action, PanelEditorAction::PanelsChanged);
+        }
+        assert_eq!(editor_view.editing_panel.keys.len(), initial_key_count - 1);
+
+        // Leaving the focused Editor clears keyboard routing.
+        assert!(tracker.on_keyboard_leave(&3));
+        assert_eq!(tracker.keyboard_target(&open), None);
+    }
+
+    #[test]
+    fn keyboard_focus_clears_on_surface_close_and_ignores_stale_surface_ids() {
+        let mut open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        tracker.on_keyboard_enter(2);
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Settings)
+        );
+
+        // Pure routing must return None if focused surface is no longer open (or replaced by a new ID).
+        open.settings = None;
+        assert_eq!(route_keyboard_input(Some(&2), &open), None);
+        open.settings = Some(20);
+        assert_eq!(route_keyboard_input(Some(&2), &open), None);
+
+        // Closing the focused surface explicitly clears focus.
+        assert!(tracker.on_surface_closed(&2));
+        assert_eq!(tracker.keyboard_target(&open), None);
+
+        // Closing a non-focused surface preserves focus on the other window.
+        tracker.on_keyboard_enter(3);
+        assert!(!tracker.on_surface_closed(&20));
+        open.settings = None;
+        assert_eq!(
+            tracker.keyboard_target(&open),
+            Some(KeyboardInputTarget::Editor)
+        );
+    }
+
+    #[test]
+    fn touch_motion_and_up_route_by_touch_down_surface_and_clean_up_on_up_cancel_and_close() {
+        let mut open = OpenSurfaces {
+            keyboard: Some(1u32),
+            settings: Some(2u32),
+            editor: Some(3u32),
+        };
+        let mut tracker = InputSurfaceTracker::default();
+
+        // Unknown surface touch-down is rejected and not tracked.
+        assert_eq!(tracker.on_touch_down(99, 999, &open), None);
+        assert_eq!(tracker.on_touch_motion(99, &open), None);
+        assert_eq!(tracker.on_touch_up(99, &open), None);
+
+        // Touch down on Settings while Editor and Keyboard are also open.
+        assert_eq!(
+            tracker.on_touch_down(10, 2, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+
+        // Concurrent touches on Editor and Keyboard route independently by touch ID.
+        assert_eq!(
+            tracker.on_touch_down(11, 3, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_down(12, 1, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(11, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Touch up clears only that touch ID and routes only to its touch-down surface.
+        assert_eq!(
+            tracker.on_touch_up(10, &open),
+            Some(SurfaceTarget::Settings)
+        );
+        assert_eq!(tracker.on_touch_motion(10, &open), None);
+        assert_eq!(tracker.on_touch_up(10, &open), None);
+        assert_eq!(
+            tracker.on_touch_motion(11, &open),
+            Some(SurfaceTarget::Editor)
+        );
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Closing Editor clears only touches on Editor, preserving Keyboard touch 12.
+        tracker.on_surface_closed(&3);
+        open.editor = None;
+        assert_eq!(tracker.on_touch_motion(11, &open), None);
+        assert_eq!(tracker.on_touch_up(11, &open), None);
+        assert_eq!(
+            tracker.on_touch_motion(12, &open),
+            Some(SurfaceTarget::Keyboard)
+        );
+
+        // Touch cancel clears all remaining active touches.
+        tracker.clear_touches();
+        assert_eq!(tracker.on_touch_motion(12, &open), None);
+        assert_eq!(tracker.on_touch_up(12, &open), None);
+    }
+}

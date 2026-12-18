@@ -1,5 +1,5 @@
-//! Embedded JSON keyboard layouts (EN/PL/UA/RU/AR), user overrides,
-//! and Standard / Compact for TV row builders.
+//! Embedded JSON keyboard layouts (EN/PL/UA/RU/AR), international layout catalog,
+//! user JSON overrides, and the shared media control row.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::keycode::{IconId, KeyCode, KeyRole, ModifierKind};
+use crate::keycode::{IconId, KeyCode, KeyRole};
 
 const EN_JSON: &str = include_str!("../layouts/en.json");
 const PL_JSON: &str = include_str!("../layouts/pl.json");
@@ -97,6 +97,16 @@ pub enum KeyAction {
     ToggleCompactPage,
 }
 
+/// True when `shift` is the distinct uppercase equivalent of `normal` (e.g. `a`/`A`, `ä`/`Ä`, `а`/`А`),
+/// meaning CapsLock should toggle between `normal` and `shift`.
+///
+/// Excludes caseless scripts (Arabic, Hebrew), non-uppercase shift pairs (French `ù`/`%`,
+/// Italian `è`/`é`), digits, and punctuation.
+#[must_use]
+pub fn is_case_pair(normal: &str, shift: &str) -> bool {
+    !normal.is_empty() && normal != shift && shift == normal.to_uppercase()
+}
+
 /// A single keycap ready for layout geometry tiling and rendering.
 #[derive(Debug, Clone)]
 pub struct KeySpec {
@@ -116,156 +126,6 @@ pub struct KeySpec {
 }
 
 impl KeySpec {
-    /// Compute the primary label and optional secondary corner hint for current modifier states.
-    #[must_use]
-    pub fn display_labels(
-        &self,
-        shift: bool,
-        uppercase: bool,
-        altgr: bool,
-    ) -> (&str, Option<&str>) {
-        if altgr && self.has_altgr {
-            if (shift || (self.is_alphabetic && uppercase))
-                && let Some(ref s) = self.altgr_shift
-            {
-                return (s.as_str(), Some(self.normal.as_str()));
-            }
-            if let Some(ref a) = self.altgr {
-                return (a.as_str(), Some(self.normal.as_str()));
-            }
-        }
-
-        if self.is_alphabetic {
-            if uppercase {
-                (&self.shift, self.altgr.as_deref())
-            } else {
-                (&self.normal, self.altgr.as_deref())
-            }
-        } else if shift {
-            (&self.shift, Some(self.normal.as_str()))
-        } else {
-            let hint = if self.shift != self.normal && !self.shift.is_empty() {
-                Some(self.shift.as_str())
-            } else {
-                None
-            };
-            (&self.normal, hint)
-        }
-    }
-
-    fn char_key(def: &CharKeyDef, code: KeyCode, altgr_override: Option<&PairLabel>) -> Self {
-        let altgr = def
-            .altgr
-            .clone()
-            .or_else(|| altgr_override.map(|p| p.normal.clone()));
-        let altgr_shift = def
-            .altgr_shift
-            .clone()
-            .or_else(|| altgr_override.map(|p| p.shift.clone()));
-        let has_altgr = altgr.is_some();
-        let is_alphabetic = def.normal.chars().next().is_some_and(|c| c.is_alphabetic());
-        Self {
-            id: def.code.clone(),
-            action: KeyAction::Key(code),
-            role: KeyRole::Character,
-            weight: 1.0,
-            normal: def.normal.clone(),
-            shift: def.shift.clone(),
-            altgr,
-            altgr_shift,
-            icon: None,
-            is_alphabetic,
-            has_altgr,
-        }
-    }
-
-    fn symbol(
-        code: KeyCode,
-        normal: impl Into<String>,
-        shift: impl Into<String>,
-        weight: f32,
-    ) -> Self {
-        let n = normal.into();
-        let s = shift.into();
-        Self {
-            id: format!("k_{}", code.raw()),
-            action: KeyAction::Key(code),
-            role: KeyRole::Character,
-            weight,
-            normal: n,
-            shift: s,
-            altgr: None,
-            altgr_shift: None,
-            icon: None,
-            is_alphabetic: false,
-            has_altgr: false,
-        }
-    }
-
-    fn modifier(id: &str, kind: ModifierKind, label: &str, weight: f32) -> Self {
-        Self {
-            id: id.to_owned(),
-            action: KeyAction::Key(kind.keycode()),
-            role: KeyRole::Modifier(kind),
-            weight,
-            normal: label.to_owned(),
-            shift: label.to_owned(),
-            altgr: None,
-            altgr_shift: None,
-            icon: None,
-            is_alphabetic: false,
-            has_altgr: false,
-        }
-    }
-
-    fn action_key(id: &str, code: KeyCode, label: &str, icon: Option<IconId>, weight: f32) -> Self {
-        Self {
-            id: id.to_owned(),
-            action: KeyAction::Key(code),
-            role: KeyRole::Action,
-            weight,
-            normal: label.to_owned(),
-            shift: label.to_owned(),
-            altgr: None,
-            altgr_shift: None,
-            icon,
-            is_alphabetic: false,
-            has_altgr: false,
-        }
-    }
-
-    fn space(weight: f32, layout_name: &str) -> Self {
-        Self {
-            id: "KEY_SPACE".to_owned(),
-            action: KeyAction::Key(KeyCode::SPACE),
-            role: KeyRole::Space,
-            weight,
-            normal: layout_name.to_owned(),
-            shift: layout_name.to_owned(),
-            altgr: None,
-            altgr_shift: None,
-            icon: None,
-            is_alphabetic: false,
-            has_altgr: false,
-        }
-    }
-
-    fn layer_toggle(label: &str, weight: f32) -> Self {
-        Self {
-            id: "LAYER_TOGGLE".to_owned(),
-            action: KeyAction::ToggleCompactPage,
-            role: KeyRole::LayerToggle,
-            weight,
-            normal: label.to_owned(),
-            shift: label.to_owned(),
-            altgr: None,
-            altgr_shift: None,
-            icon: None,
-            is_alphabetic: false,
-            has_altgr: false,
-        }
-    }
-
     fn media(id: &str, code: KeyCode, label: &str, icon: IconId, weight: f32) -> Self {
         Self {
             id: id.to_owned(),
@@ -462,388 +322,14 @@ impl LayoutRegistry {
             .filter_map(|code| self.layouts.get(code))
             .collect()
     }
-
-    /// Build rows of `KeySpec` for the requested layout, style, and Compact TV sub-page.
-    #[must_use]
-    pub fn build_rows(
-        &self,
-        code: &str,
-        style: KeyboardStyle,
-        compact_page: CompactPage,
-    ) -> Vec<Vec<KeySpec>> {
-        let def = self.get(code);
-        match style {
-            KeyboardStyle::Standard => build_standard_rows(def),
-            KeyboardStyle::CompactTv => match compact_page {
-                CompactPage::Letters => build_compact_alpha_rows(def),
-                CompactPage::SymbolsNav => build_compact_symbols_rows(def),
-            },
-        }
-    }
-}
-
-fn digit_keycode(idx: usize) -> KeyCode {
-    match idx {
-        0 => KeyCode::KEY_1,
-        1 => KeyCode::KEY_2,
-        2 => KeyCode::KEY_3,
-        3 => KeyCode::KEY_4,
-        4 => KeyCode::KEY_5,
-        5 => KeyCode::KEY_6,
-        6 => KeyCode::KEY_7,
-        7 => KeyCode::KEY_8,
-        8 => KeyCode::KEY_9,
-        9 => KeyCode::KEY_0,
-        10 => KeyCode::MINUS,
-        _ => KeyCode::EQUAL,
-    }
-}
-
-fn digit_normal(idx: usize) -> &'static str {
-    match idx {
-        0 => "1",
-        1 => "2",
-        2 => "3",
-        3 => "4",
-        4 => "5",
-        5 => "6",
-        6 => "7",
-        7 => "8",
-        8 => "9",
-        9 => "0",
-        10 => "-",
-        _ => "=",
-    }
-}
-
-fn build_standard_rows(def: &LayoutDefinition) -> Vec<Vec<KeySpec>> {
-    // Row 0: ` 1 2 3 4 5 6 7 8 9 0 - = Backspace (total weight = 15.0)
-    let mut row0 = Vec::with_capacity(14);
-    row0.push(KeySpec::symbol(
-        KeyCode::GRAVE,
-        def.grave.normal.clone(),
-        def.grave.shift.clone(),
-        1.0,
-    ));
-    for idx in 0..12 {
-        let shift = def
-            .digits_shift
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| digit_normal(idx).to_owned());
-        row0.push(KeySpec::symbol(
-            digit_keycode(idx),
-            digit_normal(idx),
-            shift,
-            1.0,
-        ));
-    }
-    row0.push(KeySpec::action_key(
-        "KEY_BACKSPACE",
-        KeyCode::BACKSPACE,
-        "Bksp",
-        Some(IconId::Backspace),
-        2.0,
-    ));
-
-    // Row 1: Tab + 13 top_row keys (1.5 + 12*1.0 + 1.5 = 15.0)
-    let mut row1 = Vec::with_capacity(14);
-    row1.push(KeySpec::action_key(
-        "KEY_TAB",
-        KeyCode::TAB,
-        "Tab",
-        None,
-        1.5,
-    ));
-    for (i, key) in def.top_row.iter().enumerate() {
-        if let Some(kc) = KeyCode::from_name(&key.code) {
-            let mut spec = KeySpec::char_key(key, kc, def.altgr.get(&key.code));
-            if i + 1 == def.top_row.len() {
-                spec.weight = 1.5;
-            }
-            row1.push(spec);
-        }
-    }
-
-    // Row 2: Caps + 11 home_row keys + Enter (1.8 + 11*1.0 + 2.2 = 15.0)
-    let mut row2 = Vec::with_capacity(13);
-    row2.push(KeySpec::modifier(
-        "KEY_CAPSLOCK",
-        ModifierKind::CapsLock,
-        "Caps",
-        1.8,
-    ));
-    for key in &def.home_row {
-        if let Some(kc) = KeyCode::from_name(&key.code) {
-            row2.push(KeySpec::char_key(key, kc, def.altgr.get(&key.code)));
-        }
-    }
-    row2.push(KeySpec::action_key(
-        "KEY_ENTER",
-        KeyCode::ENTER,
-        "Return",
-        None,
-        2.2,
-    ));
-
-    // Row 3: Shift + 10 bottom_row keys + Up + Shift (2.1 + 10*1.0 + 1.0 + 1.9 = 15.0)
-    let mut row3 = Vec::with_capacity(13);
-    row3.push(KeySpec::modifier(
-        "KEY_LEFTSHIFT",
-        ModifierKind::Shift,
-        "Shift",
-        2.1,
-    ));
-    for key in &def.bottom_row {
-        if let Some(kc) = KeyCode::from_name(&key.code) {
-            row3.push(KeySpec::char_key(key, kc, def.altgr.get(&key.code)));
-        }
-    }
-    row3.push(KeySpec::action_key(
-        "KEY_UP",
-        KeyCode::UP,
-        "Up",
-        Some(IconId::ArrowUp),
-        1.0,
-    ));
-    row3.push(KeySpec::modifier(
-        "KEY_RIGHTSHIFT",
-        ModifierKind::Shift,
-        "Shift",
-        1.9,
-    ));
-
-    // Row 4: Ctrl Super Alt [Space] AltGr Left Down Right (1.4 + 1.3 + 1.3 + 6.4 + 1.6 + 1.0 + 1.0 + 1.0 = 15.0)
-    let row4 = vec![
-        KeySpec::modifier("KEY_LEFTCTRL", ModifierKind::Ctrl, "Ctrl", 1.4),
-        KeySpec::modifier("KEY_LEFTMETA", ModifierKind::Super, "Super", 1.3),
-        KeySpec::modifier("KEY_LEFTALT", ModifierKind::Alt, "Alt", 1.3),
-        KeySpec::space(6.4, &def.display_name),
-        KeySpec::modifier("KEY_RIGHTALT", ModifierKind::AltGr, "AltGr", 1.6),
-        KeySpec::action_key(
-            "KEY_LEFT",
-            KeyCode::LEFT,
-            "Left",
-            Some(IconId::ArrowLeft),
-            1.0,
-        ),
-        KeySpec::action_key(
-            "KEY_DOWN",
-            KeyCode::DOWN,
-            "Down",
-            Some(IconId::ArrowDown),
-            1.0,
-        ),
-        KeySpec::action_key(
-            "KEY_RIGHT",
-            KeyCode::RIGHT,
-            "Right",
-            Some(IconId::ArrowRight),
-            1.0,
-        ),
-    ];
-
-    vec![row0, row1, row2, row3, row4]
-}
-
-fn build_compact_alpha_rows(def: &LayoutDefinition) -> Vec<Vec<KeySpec>> {
-    let mut lookup: HashMap<&str, &CharKeyDef> = HashMap::new();
-    for k in def
-        .top_row
-        .iter()
-        .chain(def.home_row.iter())
-        .chain(def.bottom_row.iter())
-    {
-        lookup.insert(k.code.as_str(), k);
-    }
-
-    // Row 0: compact top letters + Backspace
-    let mut row0 = Vec::new();
-    if let Some(codes) = def.compact_rows.first() {
-        for code in codes {
-            if let (Some(kdef), Some(kc)) = (lookup.get(code.as_str()), KeyCode::from_name(code)) {
-                row0.push(KeySpec::char_key(kdef, kc, def.altgr.get(code)));
-            }
-        }
-    }
-    row0.push(KeySpec::action_key(
-        "KEY_BACKSPACE",
-        KeyCode::BACKSPACE,
-        "Bksp",
-        Some(IconId::Backspace),
-        1.5,
-    ));
-
-    // Row 1: compact home letters + Enter
-    let mut row1 = Vec::new();
-    if let Some(codes) = def.compact_rows.get(1) {
-        for code in codes {
-            if let (Some(kdef), Some(kc)) = (lookup.get(code.as_str()), KeyCode::from_name(code)) {
-                row1.push(KeySpec::char_key(kdef, kc, def.altgr.get(code)));
-            }
-        }
-    }
-    row1.push(KeySpec::action_key(
-        "KEY_ENTER",
-        KeyCode::ENTER,
-        "Return",
-        None,
-        1.8,
-    ));
-
-    // Row 2: Shift + compact bottom letters + Up
-    let mut row2 = Vec::new();
-    row2.push(KeySpec::modifier(
-        "KEY_LEFTSHIFT",
-        ModifierKind::Shift,
-        "Shift",
-        1.5,
-    ));
-    if let Some(codes) = def.compact_rows.get(2) {
-        for code in codes {
-            if let (Some(kdef), Some(kc)) = (lookup.get(code.as_str()), KeyCode::from_name(code)) {
-                row2.push(KeySpec::char_key(kdef, kc, def.altgr.get(code)));
-            }
-        }
-    }
-    row2.push(KeySpec::action_key(
-        "KEY_UP",
-        KeyCode::UP,
-        "Up",
-        Some(IconId::ArrowUp),
-        1.1,
-    ));
-
-    // Row 3: 123 + AltGr + Space + Left Down Right
-    let row3 = vec![
-        KeySpec::layer_toggle("123", 1.5),
-        KeySpec::modifier("KEY_RIGHTALT", ModifierKind::AltGr, "AltGr", 1.4),
-        KeySpec::space(5.6, &def.display_name),
-        KeySpec::action_key(
-            "KEY_LEFT",
-            KeyCode::LEFT,
-            "Left",
-            Some(IconId::ArrowLeft),
-            1.0,
-        ),
-        KeySpec::action_key(
-            "KEY_DOWN",
-            KeyCode::DOWN,
-            "Down",
-            Some(IconId::ArrowDown),
-            1.0,
-        ),
-        KeySpec::action_key(
-            "KEY_RIGHT",
-            KeyCode::RIGHT,
-            "Right",
-            Some(IconId::ArrowRight),
-            1.0,
-        ),
-    ];
-
-    vec![row0, row1, row2, row3]
-}
-
-fn build_compact_symbols_rows(def: &LayoutDefinition) -> Vec<Vec<KeySpec>> {
-    // Row 0: F1..F12
-    let row0 = vec![
-        KeySpec::action_key("KEY_F1", KeyCode::F1, "F1", None, 1.0),
-        KeySpec::action_key("KEY_F2", KeyCode::F2, "F2", None, 1.0),
-        KeySpec::action_key("KEY_F3", KeyCode::F3, "F3", None, 1.0),
-        KeySpec::action_key("KEY_F4", KeyCode::F4, "F4", None, 1.0),
-        KeySpec::action_key("KEY_F5", KeyCode::F5, "F5", None, 1.0),
-        KeySpec::action_key("KEY_F6", KeyCode::F6, "F6", None, 1.0),
-        KeySpec::action_key("KEY_F7", KeyCode::F7, "F7", None, 1.0),
-        KeySpec::action_key("KEY_F8", KeyCode::F8, "F8", None, 1.0),
-        KeySpec::action_key("KEY_F9", KeyCode::F9, "F9", None, 1.0),
-        KeySpec::action_key("KEY_F10", KeyCode::F10, "F10", None, 1.0),
-        KeySpec::action_key("KEY_F11", KeyCode::F11, "F11", None, 1.0),
-        KeySpec::action_key("KEY_F12", KeyCode::F12, "F12", None, 1.0),
-    ];
-
-    // Row 1: 1..0 - = Backspace
-    let mut row1 = Vec::with_capacity(13);
-    for idx in 0..12 {
-        let shift = def
-            .digits_shift
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| digit_normal(idx).to_owned());
-        row1.push(KeySpec::symbol(
-            digit_keycode(idx),
-            digit_normal(idx),
-            shift,
-            1.0,
-        ));
-    }
-    row1.push(KeySpec::action_key(
-        "KEY_BACKSPACE",
-        KeyCode::BACKSPACE,
-        "Bksp",
-        Some(IconId::Backspace),
-        1.6,
-    ));
-
-    // Row 2: Punctuation + Navigation (Home/End/PgUp/PgDn/Del)
-    let row2 = vec![
-        KeySpec::symbol(
-            KeyCode::GRAVE,
-            def.grave.normal.clone(),
-            def.grave.shift.clone(),
-            1.0,
-        ),
-        KeySpec::symbol(KeyCode::LEFTBRACE, "[", "{", 1.0),
-        KeySpec::symbol(KeyCode::RIGHTBRACE, "]", "}", 1.0),
-        KeySpec::symbol(KeyCode::BACKSLASH, "\\", "|", 1.0),
-        KeySpec::symbol(KeyCode::SEMICOLON, ";", ":", 1.0),
-        KeySpec::symbol(KeyCode::APOSTROPHE, "'", "\"", 1.0),
-        KeySpec::symbol(KeyCode::SLASH, "/", "?", 1.0),
-        KeySpec::action_key("KEY_HOME", KeyCode::HOME, "Home", None, 1.15),
-        KeySpec::action_key("KEY_END", KeyCode::END, "End", None, 1.05),
-        KeySpec::action_key("KEY_PAGEUP", KeyCode::PAGEUP, "PgUp", None, 1.15),
-        KeySpec::action_key("KEY_PAGEDOWN", KeyCode::PAGEDOWN, "PgDn", None, 1.15),
-        KeySpec::action_key("KEY_DELETE", KeyCode::DELETE, "Del", None, 1.1),
-    ];
-
-    // Row 3: ABC Tab Ctrl Super Alt Space Left Down Right Enter
-    let row3 = vec![
-        KeySpec::layer_toggle("ABC", 1.5),
-        KeySpec::action_key("KEY_TAB", KeyCode::TAB, "Tab", None, 1.1),
-        KeySpec::modifier("KEY_LEFTCTRL", ModifierKind::Ctrl, "Ctrl", 1.15),
-        KeySpec::modifier("KEY_LEFTMETA", ModifierKind::Super, "Super", 1.2),
-        KeySpec::modifier("KEY_LEFTALT", ModifierKind::Alt, "Alt", 1.05),
-        KeySpec::space(3.0, &def.short_label),
-        KeySpec::action_key(
-            "KEY_LEFT",
-            KeyCode::LEFT,
-            "Left",
-            Some(IconId::ArrowLeft),
-            0.9,
-        ),
-        KeySpec::action_key(
-            "KEY_DOWN",
-            KeyCode::DOWN,
-            "Down",
-            Some(IconId::ArrowDown),
-            0.9,
-        ),
-        KeySpec::action_key(
-            "KEY_RIGHT",
-            KeyCode::RIGHT,
-            "Right",
-            Some(IconId::ArrowRight),
-            0.9,
-        ),
-        KeySpec::action_key("KEY_ENTER", KeyCode::ENTER, "Return", None, 1.5),
-    ];
-
-    vec![row0, row1, row2, row3]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::{
+        GridKeyAction, ResolvedGridKey, build_compact_tv_panel, build_standard_panel,
+    };
 
     #[test]
     fn loads_all_builtin_layouts() {
@@ -883,10 +369,15 @@ mod tests {
     #[test]
     fn polish_layout_marks_all_diacritic_altgr_keys() {
         let reg = LayoutRegistry::new();
-        let rows = reg.build_rows("pl", KeyboardStyle::Standard, CompactPage::Letters);
-        let altgr_keys: Vec<_> = rows
+        let pl = reg.get("pl");
+        let panel = build_standard_panel();
+        let resolved: Vec<_> = panel
+            .keys
+            .into_iter()
+            .map(|k| ResolvedGridKey::resolve(k, pl))
+            .collect();
+        let altgr_keys: Vec<_> = resolved
             .iter()
-            .flatten()
             .filter(|k| k.has_altgr)
             .map(|k| (k.normal.as_str(), k.altgr.as_deref().unwrap_or("")))
             .collect();
@@ -902,16 +393,68 @@ mod tests {
     }
 
     #[test]
-    fn standard_rows_have_balanced_row_weights() {
+    fn standard_panel_has_balanced_rows_and_resolves_all_builtin_layouts() {
         let reg = LayoutRegistry::new();
+        let panel = build_standard_panel();
+        assert!((panel.cols - 15.5).abs() < f32::EPSILON);
+        assert!((panel.rows - 5.0).abs() < f32::EPSILON);
+
+        for row_idx in 0..4 {
+            let row_y = row_idx as f32;
+            let row_width: f32 = panel
+                .keys
+                .iter()
+                .filter(|k| (k.y - row_y).abs() < f32::EPSILON)
+                .map(|k| k.w)
+                .sum();
+            assert!(
+                (row_width - panel.cols).abs() < 0.01,
+                "standard panel row {row_idx} has unbalanced width {row_width}"
+            );
+        }
+        // Bottom row (row 4) spans the full 15.5u along its baseline (y + h == 5.0).
+        let bottom_width: f32 = panel
+            .keys
+            .iter()
+            .filter(|k| ((k.y + k.h) - panel.rows).abs() < f32::EPSILON)
+            .map(|k| k.w)
+            .sum();
+        assert!(
+            (bottom_width - panel.cols).abs() < 0.01,
+            "standard panel bottom row has unbalanced baseline width {bottom_width}"
+        );
+
         for code in BUILTIN_LAYOUT_CODES {
-            let rows = reg.build_rows(code, KeyboardStyle::Standard, CompactPage::Letters);
-            assert_eq!(rows.len(), 5, "standard mode must have 5 rows for {code}");
-            for (idx, row) in rows.iter().enumerate() {
-                let sum: f32 = row.iter().map(|k| k.weight).sum();
+            let def = reg.get(code);
+            assert_eq!(def.top_row.len(), 13, "top_row length mismatch for {code}");
+            assert_eq!(
+                def.home_row.len(),
+                11,
+                "home_row length mismatch for {code}"
+            );
+            assert_eq!(
+                def.bottom_row.len(),
+                10,
+                "bottom_row length mismatch for {code}"
+            );
+            for k in def
+                .top_row
+                .iter()
+                .chain(def.home_row.iter())
+                .chain(def.bottom_row.iter())
+            {
                 assert!(
-                    (sum - 15.0).abs() < 0.01,
-                    "row {idx} in {code} has unbalanced weight {sum}"
+                    KeyCode::from_name(&k.code).is_some(),
+                    "unknown keycode {} in layout {code}",
+                    k.code
+                );
+            }
+            for spec in &panel.keys {
+                let resolved = ResolvedGridKey::resolve(spec.clone(), def);
+                assert!(
+                    !resolved.normal.is_empty(),
+                    "empty resolved normal label for {} in {code}",
+                    spec.id
                 );
             }
         }
@@ -921,21 +464,40 @@ mod tests {
     fn compact_tv_pages_include_toggle_and_all_letters() {
         let reg = LayoutRegistry::new();
         for code in BUILTIN_LAYOUT_CODES {
-            let alpha = reg.build_rows(code, KeyboardStyle::CompactTv, CompactPage::Letters);
-            assert_eq!(alpha.len(), 4);
+            let def = reg.get(code);
+            let alpha = build_compact_tv_panel(def, CompactPage::Letters);
+            assert!((alpha.rows - 4.0).abs() < f32::EPSILON);
             assert!(
                 alpha
+                    .keys
                     .iter()
-                    .flatten()
-                    .any(|k| k.action == KeyAction::ToggleCompactPage && k.normal == "123")
+                    .any(|k| k.action == GridKeyAction::ToggleCompactPage && k.label == "123"),
+                "Compact TV alpha page missing 123 toggle for {code}"
             );
+            for row in &def.compact_rows {
+                for key_code in row {
+                    let spec = alpha
+                        .keys
+                        .iter()
+                        .find(|k| k.id == *key_code)
+                        .unwrap_or_else(|| {
+                            panic!("Compact TV alpha page missing {key_code} for {code}")
+                        });
+                    let resolved = ResolvedGridKey::resolve(spec.clone(), def);
+                    assert!(
+                        !resolved.normal.is_empty(),
+                        "empty resolved compact letter {key_code} in {code}"
+                    );
+                }
+            }
 
-            let sym = reg.build_rows(code, KeyboardStyle::CompactTv, CompactPage::SymbolsNav);
-            assert_eq!(sym.len(), 4);
+            let sym = build_compact_tv_panel(def, CompactPage::SymbolsNav);
+            assert!((sym.rows - 4.0).abs() < f32::EPSILON);
             assert!(
-                sym.iter()
-                    .flatten()
-                    .any(|k| k.action == KeyAction::ToggleCompactPage && k.normal == "ABC")
+                sym.keys
+                    .iter()
+                    .any(|k| k.action == GridKeyAction::ToggleCompactPage && k.label == "ABC"),
+                "Compact TV symbols page missing ABC toggle for {code}"
             );
         }
     }

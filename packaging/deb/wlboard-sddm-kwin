@@ -2,6 +2,15 @@
 # Wrapper used by SDDM Wayland so kwin_wayland launches wlboard as the
 # login-screen virtual keyboard and shows it reliably on both touch and
 # mouse/VM systems (KWIN_IM_SHOW_ALWAYS=1 + native Wayland text-input).
+set -eu
+
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+PREFIX="$(CDPATH='' cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+case "${PREFIX}" in
+    /) WLBOARD_IM="/bin/wlboard-im" ;;
+    *) WLBOARD_IM="${PREFIX}/bin/wlboard-im" ;;
+esac
+
 export KWIN_IM_SHOW_ALWAYS=1
 unset QT_IM_MODULE GTK_IM_MODULE
-exec kwin_wayland --drm --no-lockscreen --no-global-shortcuts --inputmethod /usr/bin/wlboard-im --locale1 "$@"
+exec kwin_wayland --drm --no-lockscreen --no-global-shortcuts --inputmethod "${WLBOARD_IM}" --locale1 "$@"

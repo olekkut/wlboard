@@ -6,8 +6,12 @@
 //!   by the Wayland/X11 runtime) plus automatic CLI fallback (`wl-copy`/`wl-paste`, `xclip`, `xsel`) so
 //!   copying to external desktop apps works reliably even when an unfocused surface copies via mouse click.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use wlboard_platform::process::{run_command_output_with_timeout, run_command_with_stdin_timeout};
+
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// In-process + system desktop clipboard cache.
 #[derive(Debug, Default, Clone)]
@@ -75,30 +79,16 @@ impl ClipboardBridge {
 }
 
 fn try_pipe_cmd(program: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    // Wait briefly for wl-copy/xclip to fork/complete cleanly.
-    let _ = child.wait();
-    true
+    run_command_with_stdin_timeout(program, args, text.as_bytes(), CLIPBOARD_WRITE_TIMEOUT)
+        .is_ok_and(|status| status.success())
 }
 
 fn try_read_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    try_read_cmd_with_timeout(program, args, CLIPBOARD_READ_TIMEOUT)
+}
+
+fn try_read_cmd_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let output = run_command_output_with_timeout(program, args, timeout).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -108,5 +98,31 @@ fn try_read_cmd(program: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(trimmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn clipboard_read_returns_fast_output_and_times_out_on_hung_helper() {
+        let ok = try_read_cmd_with_timeout(
+            "sh",
+            &["-c", "printf 'hello clipboard\\n'"],
+            Duration::from_secs(2),
+        );
+        assert_eq!(ok.as_deref(), Some("hello clipboard"));
+
+        let started = Instant::now();
+        let hung = try_read_cmd_with_timeout("sleep", &["10"], Duration::from_millis(120));
+        assert_eq!(hung, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "clipboard read hung past timeout: {:?}",
+            started.elapsed()
+        );
     }
 }

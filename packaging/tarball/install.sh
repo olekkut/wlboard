@@ -43,11 +43,19 @@ done
 
 # Trim trailing slash from PREFIX (except root '/')
 case "$PREFIX" in
-    /) ;;
-    */) PREFIX="${PREFIX%/}" ;;
+    /)
+        PREFIX_JOIN=""
+        ;;
+    */)
+        PREFIX="${PREFIX%/}"
+        PREFIX_JOIN="${PREFIX}"
+        ;;
+    *)
+        PREFIX_JOIN="${PREFIX}"
+        ;;
 esac
 
-TARGET_ROOT="${DESTDIR}${PREFIX}"
+TARGET_ROOT="${DESTDIR}${PREFIX_JOIN}"
 
 install -d -m 0755 \
     "${TARGET_ROOT}/bin" \
@@ -59,17 +67,15 @@ install -d -m 0755 \
     "${TARGET_ROOT}/share/licenses/wlboard"
 
 install -m 0755 "${SCRIPT_DIR}/wlboard" "${TARGET_ROOT}/bin/wlboard"
+install -m 0755 "${SCRIPT_DIR}/wlboard-im" "${TARGET_ROOT}/bin/wlboard-im"
 
-# Rewrite /usr/bin paths when installing to a non-/usr prefix so launchers resolve cleanly
-sed "s|/usr/bin/wlboard|${PREFIX}/bin/wlboard|g" "${SCRIPT_DIR}/wlboard-im" \
-    > "${TARGET_ROOT}/bin/wlboard-im"
-chmod 0755 "${TARGET_ROOT}/bin/wlboard-im"
-
-sed "s|/usr/bin/wlboard|${PREFIX}/bin/wlboard|g" "${SCRIPT_DIR}/io.github.olekkut.wlboard.desktop" \
+# Rewrite /usr/bin paths in desktop entries when installing to a non-/usr prefix so launchers resolve cleanly
+SED_PREFIX="$(printf '%s' "${PREFIX_JOIN}" | sed 's/[\\&|]/\\&/g')"
+sed "s|/usr/bin/wlboard|${SED_PREFIX}/bin/wlboard|g" "${SCRIPT_DIR}/io.github.olekkut.wlboard.desktop" \
     > "${TARGET_ROOT}/share/applications/io.github.olekkut.wlboard.desktop"
 chmod 0644 "${TARGET_ROOT}/share/applications/io.github.olekkut.wlboard.desktop"
 
-sed "s|/usr/bin/wlboard-im|${PREFIX}/bin/wlboard-im|g" "${SCRIPT_DIR}/io.github.olekkut.wlboard-im.desktop" \
+sed "s|/usr/bin/wlboard-im|${SED_PREFIX}/bin/wlboard-im|g" "${SCRIPT_DIR}/io.github.olekkut.wlboard-im.desktop" \
     > "${TARGET_ROOT}/share/applications/io.github.olekkut.wlboard-im.desktop"
 chmod 0644 "${TARGET_ROOT}/share/applications/io.github.olekkut.wlboard-im.desktop"
 
@@ -132,4 +138,4 @@ if [ -z "$DESTDIR" ]; then
     fi
 fi
 
-echo "Installed wlboard to ${TARGET_ROOT}"
+echo "Installed wlboard to ${DESTDIR}${PREFIX}"
