@@ -65,7 +65,7 @@ Prebuilt release packages for **`x86_64`** and **`aarch64`** (built against `gli
 ### Debian / Ubuntu / Kubuntu (`.deb`)
 
 ```bash
-VER="0.4.0"
+VER="0.5.0"
 ARCH="$(uname -m)" # x86_64 or aarch64
 curl -fsSL -o "/tmp/wlboard.deb" \
   "https://github.com/olekkut/wlboard/releases/download/v${VER}/wlboard-${VER}-linux-${ARCH}.deb" \
@@ -76,7 +76,7 @@ curl -fsSL -o "/tmp/wlboard.deb" \
 ### Fedora / openSUSE / RHEL (`.rpm`)
 
 ```bash
-VER="0.4.0"
+VER="0.5.0"
 ARCH="$(uname -m)" # x86_64 or aarch64
 curl -fsSL -o "/tmp/wlboard.rpm" \
   "https://github.com/olekkut/wlboard/releases/download/v${VER}/wlboard-${VER}-linux-${ARCH}.rpm" \
@@ -91,7 +91,7 @@ curl -fsSL -o "/tmp/wlboard.rpm" \
 Direct release package:
 
 ```bash
-VER="0.4.0"
+VER="0.5.0"
 ARCH="$(uname -m)" # x86_64 or aarch64
 curl -fsSL -o "/tmp/wlboard.pkg.tar.zst" \
   "https://github.com/olekkut/wlboard/releases/download/v${VER}/wlboard-${VER}-linux-${ARCH}.pkg.tar.zst" \
@@ -104,7 +104,7 @@ curl -fsSL -o "/tmp/wlboard.pkg.tar.zst" \
 ### Generic Linux (`.tar.gz` + `install.sh`)
 
 ```bash
-VER="0.4.0"
+VER="0.5.0"
 ARCH="$(uname -m)" # x86_64 or aarch64
 curl -fsSL "https://github.com/olekkut/wlboard/releases/download/v${VER}/wlboard-${VER}-linux-${ARCH}.tar.gz" \
   | tar -xz -C /tmp
@@ -117,7 +117,7 @@ rm -rf "/tmp/wlboard-${VER}-linux-${ARCH}"
 ### Verify Checksums (`SHA256SUMS`)
 
 ```bash
-VER="0.4.0"
+VER="0.5.0"
 curl -fsSLO "https://github.com/olekkut/wlboard/releases/download/v${VER}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS
 ```

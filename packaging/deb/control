@@ -1,5 +1,5 @@
 Package: wlboard
-Version: 0.4.0-1
+Version: 0.5.0-1
 Section: utils
 Priority: optional
 Architecture: amd64
