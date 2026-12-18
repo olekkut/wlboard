@@ -270,7 +270,11 @@ impl SettingsView {
         );
         ctx.renderer.draw_text(
             ctx.pixmap,
-            "wlboard v0.4.0 — Native Wayland & X11 virtual keyboard, 28 languages & Panel Editor in Rust",
+            concat!(
+                "wlboard v",
+                env!("CARGO_PKG_VERSION"),
+                " — Native Wayland & X11 virtual keyboard, 28 languages & Panel Editor in Rust"
+            ),
             Rect::new(x + 14.0, y + 32.0, w - 28.0, 20.0),
             11.2,
             500,
